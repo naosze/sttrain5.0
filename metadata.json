@@ -1,0 +1,9 @@
+{
+  "name": "ST train 3.9 finalized",
+  "description": "A Cantonese speech therapy app for children with mild intellectual disabilities, featuring listening and speaking exercises with real-time feedback and AI speech recognition.",
+  "requestFramePermissions": [
+    "microphone",
+    "camera"
+  ],
+  "majorCapabilities": []
+}
