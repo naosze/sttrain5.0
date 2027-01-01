@@ -4,9 +4,30 @@ import { triggerDownload } from '../lib/utils';
 const TR_KEY_RECORDS = 'speechtrain_track_records';
 const TR_KEY_STUDENT = 'speechtrain_student_name';
 const TR_KEY_GAS_URL = 'speechtrain_gas_url';
+const TR_KEY_SHEET_URL = 'speechtrain_sheet_url';
+const TR_KEY_BASE_URL = 'speechtrain_base_url';
+const TR_KEY_DEFAULT_LESSON = 'speechtrain_default_lesson';
+const TR_KEY_QR_INCLUDE_TRACKER = 'speechtrain_qr_include_tracker';
 const TR_KEY_TEACHER_KEY = 'speechtrain_teacher_key';
 const TR_KEY_AUTO_EMBED = 'speechtrain_gas_auto_embed';
 const TR_KEY_TEACHER_UNLOCKED = 'speechtrain_teacher_unlocked';
+const TR_KEY_STUDENTS_CACHE = 'speechtrain_students_cache';
+
+let sessionForceStudentMode = false;
+
+export interface StudentAccount {
+  studentName: string;
+  groupNote?: string;
+  lessonUrl?: string;
+}
+
+export function setSessionForceStudentMode(force: boolean) {
+  sessionForceStudentMode = force;
+}
+
+export function isSessionForceStudentMode(): boolean {
+  return sessionForceStudentMode;
+}
 
 export function formatLocalDateTime(ts?: number): string {
   const d = new Date(ts || Date.now());
@@ -42,6 +63,91 @@ export function getSavedGasUrl(): string {
   }
 }
 
+export function setSavedGasUrl(url: string) {
+  try {
+    const clean = url.trim();
+    if (clean) localStorage.setItem(TR_KEY_GAS_URL, clean);
+    else localStorage.removeItem(TR_KEY_GAS_URL);
+  } catch {
+    // ignore
+  }
+}
+
+export function getSavedSheetUrl(): string {
+  try {
+    return (localStorage.getItem(TR_KEY_SHEET_URL) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setSavedSheetUrl(url: string) {
+  try {
+    const clean = url.trim();
+    if (clean) localStorage.setItem(TR_KEY_SHEET_URL, clean);
+    else localStorage.removeItem(TR_KEY_SHEET_URL);
+  } catch {
+    // ignore
+  }
+}
+
+export function getSavedBaseUrl(): string {
+  try {
+    const saved = (localStorage.getItem(TR_KEY_BASE_URL) || '').trim();
+    if (saved) return saved;
+    if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
+      return `${window.location.origin}${window.location.pathname}`;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export function setSavedBaseUrl(url: string) {
+  try {
+    const clean = url.trim();
+    if (clean) localStorage.setItem(TR_KEY_BASE_URL, clean);
+    else localStorage.removeItem(TR_KEY_BASE_URL);
+  } catch {
+    // ignore
+  }
+}
+
+export function getSavedDefaultLesson(): string {
+  try {
+    return (localStorage.getItem(TR_KEY_DEFAULT_LESSON) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setSavedDefaultLesson(val: string) {
+  try {
+    const clean = val.trim();
+    if (clean) localStorage.setItem(TR_KEY_DEFAULT_LESSON, clean);
+    else localStorage.removeItem(TR_KEY_DEFAULT_LESSON);
+  } catch {
+    // ignore
+  }
+}
+
+export function getQrIncludeTracker(): boolean {
+  try {
+    return localStorage.getItem(TR_KEY_QR_INCLUDE_TRACKER) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+export function setQrIncludeTracker(include: boolean) {
+  try {
+    localStorage.setItem(TR_KEY_QR_INCLUDE_TRACKER, include ? '1' : '0');
+  } catch {
+    // ignore
+  }
+}
+
 export function getTeacherKey(): string {
   try {
     return (localStorage.getItem(TR_KEY_TEACHER_KEY) || '1234').trim();
@@ -60,9 +166,7 @@ export function getAutoEmbedTracker(): boolean {
 
 export function saveTrackerSettings(url: string, teacherKey: string, autoEmbed: boolean) {
   try {
-    const cleanUrl = url.trim();
-    if (cleanUrl) localStorage.setItem(TR_KEY_GAS_URL, cleanUrl);
-    else localStorage.removeItem(TR_KEY_GAS_URL);
+    setSavedGasUrl(url);
 
     const cleanKey = teacherKey.trim();
     if (cleanKey) localStorage.setItem(TR_KEY_TEACHER_KEY, cleanKey);
@@ -75,6 +179,7 @@ export function saveTrackerSettings(url: string, teacherKey: string, autoEmbed: 
 }
 
 export function isTeacherUnlocked(): boolean {
+  if (sessionForceStudentMode) return false;
   try {
     return localStorage.getItem(TR_KEY_TEACHER_UNLOCKED) === '1';
   } catch {
@@ -83,6 +188,7 @@ export function isTeacherUnlocked(): boolean {
 }
 
 export function setTeacherUnlocked(unlocked: boolean) {
+  if (unlocked) sessionForceStudentMode = false;
   try {
     if (unlocked) localStorage.setItem(TR_KEY_TEACHER_UNLOCKED, '1');
     else localStorage.removeItem(TR_KEY_TEACHER_UNLOCKED);
@@ -90,6 +196,214 @@ export function setTeacherUnlocked(unlocked: boolean) {
     // ignore
   }
 }
+
+// ===== Student Accounts (Local Cache + Optional GAS Sync) =====
+
+export function getCachedStudents(): StudentAccount[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TR_KEY_STUDENTS_CACHE) || '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((s) => s && String(s.studentName || '').trim())
+      .map((s) => ({
+        studentName: String(s.studentName).trim(),
+        groupNote: String(s.groupNote || '').trim(),
+        lessonUrl: String(s.lessonUrl || '').trim(),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function saveCachedStudents(students: StudentAccount[]) {
+  try {
+    localStorage.setItem(TR_KEY_STUDENTS_CACHE, JSON.stringify(students));
+  } catch {
+    // ignore
+  }
+}
+
+export function addLocalStudents(
+  names: string[],
+  groupNote = '',
+  lessonUrl = ''
+): { students: StudentAccount[]; addedCount: number; skippedCount: number } {
+  const existing = getCachedStudents();
+  const seen = new Set(existing.map((s) => s.studentName));
+  let addedCount = 0;
+  let skippedCount = 0;
+  const next = [...existing];
+  for (const raw of names) {
+    const name = raw.trim();
+    if (!name) continue;
+    if (seen.has(name)) {
+      skippedCount++;
+      continue;
+    }
+    seen.add(name);
+    next.push({ studentName: name, groupNote: groupNote.trim(), lessonUrl: lessonUrl.trim() });
+    addedCount++;
+  }
+  saveCachedStudents(next);
+  return { students: next, addedCount, skippedCount };
+}
+
+export function removeLocalStudents(names: string[]): StudentAccount[] {
+  const target = new Set(names.map((n) => n.trim()));
+  const next = getCachedStudents().filter((s) => !target.has(s.studentName));
+  saveCachedStudents(next);
+  return next;
+}
+
+export function buildStudentQrUrl(
+  student: StudentAccount,
+  opts?: { baseUrl?: string; defaultLesson?: string; includeTracker?: boolean; gasUrl?: string }
+): string {
+  let base = (opts?.baseUrl ?? getSavedBaseUrl()).trim();
+  if (!base && typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
+    base = `${window.location.origin}${window.location.pathname}`;
+  }
+  if (!base) return '';
+  if (!/^https?:\/\//i.test(base)) base = 'https://' + base;
+
+  const lessonPath = (student.lessonUrl || opts?.defaultLesson || getSavedDefaultLesson() || '').trim();
+  const includeTracker = opts?.includeTracker ?? getQrIncludeTracker();
+  const gas = includeTracker ? (opts?.gasUrl ?? getSavedGasUrl()).trim() : '';
+
+  try {
+    const u = new URL(base);
+    u.searchParams.set('student', student.studentName);
+    if (lessonPath) u.searchParams.set('lesson', lessonPath);
+    if (gas) u.searchParams.set('tracker', gas);
+    return u.toString();
+  } catch {
+    const q = [`student=${encodeURIComponent(student.studentName)}`];
+    if (lessonPath) q.push(`lesson=${encodeURIComponent(lessonPath)}`);
+    if (gas) q.push(`tracker=${encodeURIComponent(gas)}`);
+    return `${base}${base.includes('?') ? '&' : '?'}${q.join('&')}`;
+  }
+}
+
+function syncLinkedSheetFromResponse(json: any) {
+  if (json?.sheetUrl && typeof json.sheetUrl === 'string') {
+    setSavedSheetUrl(json.sheetUrl);
+  }
+  if (Array.isArray(json?.students)) {
+    const list: StudentAccount[] = json.students
+      .filter((s: any) => s && String(s.studentName || '').trim())
+      .map((s: any) => ({
+        studentName: String(s.studentName).trim(),
+        groupNote: String(s.groupNote || '').trim(),
+        lessonUrl: String(s.lessonUrl || '').trim(),
+      }));
+    saveCachedStudents(list);
+  }
+}
+
+export async function syncStudentsFromGas(
+  url: string,
+  teacherKey: string
+): Promise<{ ok: boolean; students?: StudentAccount[]; error?: string }> {
+  const cleanUrl = url.trim();
+  if (!cleanUrl) return { ok: false, error: '請先輸入 Google Apps Script Web App 網址' };
+  try {
+    const sep = cleanUrl.includes('?') ? '&' : '?';
+    const res = await fetch(
+      `${cleanUrl}${sep}action=students&key=${encodeURIComponent(teacherKey.trim() || '1234')}`
+    );
+    const j = await res.json();
+    if (!j || !j.ok) return { ok: false, error: j?.error || '同步失敗' };
+    if (!Array.isArray(j.students)) {
+      return {
+        ok: false,
+        error: '偵測到 GAS 仍是舊版本（未支援 Students 分頁）。請更新 GAS 程式碼並重新部署新版本！',
+      };
+    }
+    syncLinkedSheetFromResponse(j);
+    return { ok: true, students: getCachedStudents() };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || '無法連線至 Google Sheet' };
+  }
+}
+
+export async function addStudentsToGas(
+  url: string,
+  teacherKey: string,
+  students: StudentAccount[]
+): Promise<{ ok: boolean; students?: StudentAccount[]; addedCount?: number; skippedCount?: number; error?: string }> {
+  const cleanUrl = url.trim();
+  if (!cleanUrl) return { ok: false, error: '尚未設定 GAS Web App 網址' };
+  try {
+    const res = await fetch(cleanUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'add_students',
+        key: teacherKey.trim() || '1234',
+        students: students.map((s) => ({
+          studentName: s.studentName.trim(),
+          groupNote: (s.groupNote || '').trim(),
+          lessonUrl: (s.lessonUrl || '').trim(),
+        })),
+      }),
+    });
+    const j = await res.json();
+    if (!j || !j.ok) return { ok: false, error: j?.error || '新增失敗' };
+    if (!Array.isArray(j.students)) {
+      return {
+        ok: false,
+        error: '偵測到 GAS 仍是舊版本（未支援 Students 分頁），已改存於本機。',
+      };
+    }
+    syncLinkedSheetFromResponse(j);
+    return {
+      ok: true,
+      students: getCachedStudents(),
+      addedCount: j.addedCount ?? students.length,
+      skippedCount: j.skippedCount ?? 0,
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || '同步 Google Sheet 失敗' };
+  }
+}
+
+export async function deleteStudentsFromGas(
+  url: string,
+  teacherKey: string,
+  studentNames: string[],
+  alsoDeleteRecords = false
+): Promise<{ ok: boolean; students?: StudentAccount[]; deletedStudents?: number; deletedRecords?: number; error?: string }> {
+  const cleanUrl = url.trim();
+  if (!cleanUrl) return { ok: false, error: '尚未設定 GAS Web App 網址' };
+  try {
+    const res = await fetch(cleanUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'delete_students',
+        key: teacherKey.trim() || '1234',
+        studentNames,
+        alsoDeleteRecords,
+      }),
+    });
+    const j = await res.json();
+    if (!j || !j.ok) return { ok: false, error: j?.error || '刪除失敗' };
+    if (typeof j.deletedStudents !== 'number') {
+      return { ok: false, error: '偵測到 GAS 版本過舊，請更新後重新部署新版本！' };
+    }
+    syncLinkedSheetFromResponse(j);
+    return {
+      ok: true,
+      students: getCachedStudents(),
+      deletedStudents: j.deletedStudents,
+      deletedRecords: j.deletedRecords || 0,
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || '刪除學生失敗' };
+  }
+}
+
+// ===== Track Records =====
 
 export function getLocalTrackRecords(): TrackRecord[] {
   try {
@@ -225,7 +539,14 @@ export async function flushPendingTrackUploads(): Promise<{ total: number; okCou
 export async function fetchTeacherCloudRecords(
   url: string,
   teacherKey: string
-): Promise<{ ok: boolean; records?: any[]; error?: string }> {
+): Promise<{
+  ok: boolean;
+  records?: any[];
+  students?: StudentAccount[];
+  sheetUrl?: string;
+  sheetTitle?: string;
+  error?: string;
+}> {
   const cleanUrl = url.trim();
   if (!cleanUrl) return { ok: false, error: '請先輸入 Google Apps Script Web App 網址' };
   try {
@@ -235,7 +556,14 @@ export async function fetchTeacherCloudRecords(
     );
     const json = await res.json();
     if (json && json.ok && Array.isArray(json.records)) {
-      return { ok: true, records: json.records };
+      syncLinkedSheetFromResponse(json);
+      return {
+        ok: true,
+        records: json.records,
+        students: Array.isArray(json.students) ? getCachedStudents() : undefined,
+        sheetUrl: json.sheetUrl,
+        sheetTitle: json.sheetTitle,
+      };
     }
     if (Array.isArray(json)) {
       return { ok: true, records: json };

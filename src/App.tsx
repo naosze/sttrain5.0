@@ -41,13 +41,17 @@ import { ExerciseLibrary } from './components/ExerciseLibrary';
 import { QRScanner } from './components/QRScanner';
 import { TeachingGuidePreviewModal } from './components/TeachingGuideModal';
 import { TrackRecordModal } from './components/TrackRecordModal';
+import { PlayingCardGrid } from './components/PlayingCardGrid';
 import {
   formatLocalDateTime,
   getEffectiveTrackerUrl,
   getStudentName,
   getVisibleStudentTrackRecords,
   prependLocalTrackRecord,
+  setSavedGasUrl,
+  setSessionForceStudentMode,
   setStudentName,
+  setTeacherUnlocked,
   updateLocalRecordStudentName,
   uploadSingleRecordToGas,
 } from './services/trackerService';
@@ -173,6 +177,72 @@ export default function App() {
   }, []);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const urlBootstrappedRef = useRef(false);
+
+  // Auto-configure student identity, tracker URL, and optional lesson when opened via student QR code
+  useEffect(() => {
+    if (urlBootstrappedRef.current) return;
+    urlBootstrappedRef.current = true;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const pStu = (params.get('student') || '').trim();
+      const pTrk = (params.get('tracker') || '').trim();
+      const pLes = (params.get('lesson') || '').trim();
+      const pTeacher = (params.get('teacher') || params.get('admin') || '').trim();
+
+      if (pStu) {
+        setStudentName(pStu);
+        setSummaryStudentName(pStu);
+        setSessionForceStudentMode(true);
+        refreshTrackBadge();
+        setStatus(`歡迎，${pStu}！準備好就可以開始練習`);
+      } else if (pTeacher === '1' || pTeacher === 'true') {
+        setSessionForceStudentMode(false);
+        setTeacherUnlocked(true);
+      }
+
+      if (pTrk) {
+        setSavedGasUrl(pTrk);
+      }
+
+      if (pLes) {
+        const directUrl = normalizeImportUrl(pLes);
+        setIsDownloading(true);
+        fetch(directUrl)
+          .then((res) => {
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            return res.json();
+          })
+          .then((json) => {
+            const newEx = normalizeImportedExercise(json, 'url');
+            setSavedExercises((prev) =>
+              prev.some((e) => e.id === newEx.id) ? prev : [newEx, ...prev]
+            );
+            setExercise(newEx);
+            if (typeof newEx.allowTextHint === 'boolean') {
+              setShowTextHint(newEx.allowTextHint);
+            }
+            if (newEx.questionOrder) {
+              setIsRandom(newEx.questionOrder === 'random');
+            }
+            setScore(0);
+            setTotalAttempts(0);
+            setCurrentRound(0);
+            setAppState('mode-selection');
+            setStatus(`已自動載入練習「${newEx.exerciseName}」`);
+          })
+          .catch((err) => {
+            console.warn('Auto lesson load failed:', err);
+            setStatus('未能自動載入指定教材，請檢查教材網址或 CORS 設定');
+          })
+          .finally(() => {
+            setIsDownloading(false);
+          });
+      }
+    } catch (e) {
+      console.warn('URL parameter parse failed:', e);
+    }
+  }, [refreshTrackBadge]);
 
   // Load saved exercises from IndexedDB on mount
   useEffect(() => {
@@ -760,8 +830,15 @@ export default function App() {
         </div>
       </header>
 
-      {/* Game Area - Optimized for Scrolling behind header/footer */}
-      <main className="h-full overflow-y-auto w-full flex flex-col items-center gap-4 pt-24 pb-[100px] px-4 md:px-6 overscroll-contain">
+      {/* Game Area - Full-height no-scroll in playing mode; scrollable elsewhere */}
+      <main
+        className={cn(
+          'h-full w-full flex flex-col items-center',
+          appState === 'playing'
+            ? 'overflow-hidden pt-[80px] pb-[78px] px-3 sm:px-5'
+            : 'overflow-y-auto gap-4 pt-24 pb-[100px] px-4 md:px-6 overscroll-contain'
+        )}
+      >
         {appState === 'qr-scanner' && (
           <QRScanner 
             initialMode={qrInitialMode}
@@ -1313,75 +1390,15 @@ export default function App() {
         )}
 
         {appState === 'playing' && (
-          <div className={cn(
-            "grid gap-4 w-full max-w-6xl px-2",
-            isReviewMode 
-              ? "grid-cols-1" 
-              : mode === 'receptive' 
-                ? "grid-cols-1 sm:grid-cols-2 md:grid-cols-3" 
-                : "grid-cols-1 max-w-2xl"
-          )}>
-            <AnimatePresence mode="wait">
-              {(isReviewMode ? [currentTarget] : options).filter(Boolean).map((item, index) => (
-                <motion.button
-                  key={`${item?.word}-${index}`}
-                  initial={{ opacity: 0, scale: 0.9 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.9 }}
-                  whileHover={!isReviewMode && mode === 'receptive' ? { scale: 1.02 } : {}}
-                  whileTap={!isReviewMode && mode === 'receptive' ? { scale: 0.98 } : {}}
-                  onClick={() => !isReviewMode && mode === 'receptive' && item && checkAnswer(item)}
-                  disabled={!!feedback && !isReviewMode}
-                  className={cn(
-                    "bg-white rounded-3xl border-4 flex flex-col items-center justify-center p-4 shadow-sm transition-all relative overflow-hidden",
-                    isReviewMode ? "min-h-[60vh] cursor-default" : mode === 'receptive' ? "min-h-[25vh] sm:min-h-[35vh]" : "min-h-[40vh] cursor-default",
-                    !isReviewMode && feedback === 'correct' && item?.word === currentTarget?.word ? "border-green-500 bg-white" : 
-                    !isReviewMode && feedback === 'wrong' && item?.word !== currentTarget?.word ? "border-red-200 opacity-50" :
-                    "border-slate-100"
-                  )}
-                >
-                  <div className="flex-grow flex items-center justify-center w-full h-full overflow-hidden p-6">
-                    <div className={cn(
-                      "relative flex items-center justify-center w-full h-full",
-                      isReviewMode ? "max-h-[50vh] max-w-[80vw]" : ""
-                    )}>
-                      {item?.type === 'emoji' ? (
-                        <span className={cn(
-                          "leading-none select-none",
-                          isReviewMode ? "text-[12rem]" : (!isReviewMode && mode === 'receptive' && optionsCount > 4 ? "text-[8rem] sm:text-[10rem]" : "text-[10rem] sm:text-[14rem]")
-                        )}>{item.content}</span>
-                      ) : (
-                        <img 
-                          src={item?.content} 
-                          alt={item?.word} 
-                          className="w-full h-full object-contain" 
-                          referrerPolicy="no-referrer" 
-                        />
-                      )}
-
-                      {!isReviewMode && feedback === 'correct' && item?.word === currentTarget?.word && (
-                        <motion.div
-                          initial={{ scale: 0 }}
-                          animate={{ scale: 1 }}
-                          transition={{ type: 'spring', stiffness: 400, damping: 22 }}
-                          className="absolute bottom-2 right-2 w-10 h-10 rounded-full bg-green-500 text-white border-2 border-white shadow-lg flex items-center justify-center"
-                        >
-                          <Check size={24} strokeWidth={3} />
-                        </motion.div>
-                      )}
-                    </div>
-                  </div>
-                  
-                  {(showTextHint || isReviewMode || (mode === 'expressive' && feedback === 'correct')) && (
-                    <span className={cn(
-                      "font-bold text-slate-700 mt-2",
-                      !isReviewMode && mode === 'receptive' && optionsCount > 4 ? "text-xl sm:text-2xl" : "text-2xl sm:text-3xl"
-                    )}>{item?.word}</span>
-                  )}
-                </motion.button>
-              ))}
-            </AnimatePresence>
-          </div>
+          <PlayingCardGrid
+            items={(isReviewMode ? [currentTarget] : options).filter(Boolean) as ExerciseItem[]}
+            isReviewMode={isReviewMode}
+            mode={mode}
+            showTextHint={showTextHint}
+            feedback={feedback}
+            currentTarget={currentTarget}
+            onSelect={checkAnswer}
+          />
         )}
 
       {/* Speech Recognition Overlay for Expressive Mode */}
