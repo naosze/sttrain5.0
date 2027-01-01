@@ -51,7 +51,7 @@ export const PlayingCardGrid: React.FC<PlayingCardGridProps> = ({
   const layout = useMemo(() => {
     const count = Math.max(1, items.length);
     const boxW = Math.max(240, size.w);
-    const boxH = Math.max(200, size.h);
+    const boxH = Math.max(200, Math.floor(size.h * 0.95));
     const isPortrait = boxW < boxH * 0.85;
 
     let cols = 1;
