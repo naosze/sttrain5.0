@@ -174,6 +174,7 @@ export function normalizeImportedExercise(raw: any, fallbackPrefix = 'imported')
     questionOrder: raw.questionOrder === 'sequential' || raw.questionOrder === 'random' ? raw.questionOrder : undefined,
     allowTextHint: typeof raw.allowTextHint === 'boolean' ? raw.allowTextHint : undefined,
     teachingGuide: raw.teachingGuide && typeof raw.teachingGuide === 'object' ? raw.teachingGuide : undefined,
+    trackerUrl: typeof raw.trackerUrl === 'string' && raw.trackerUrl.trim() ? raw.trackerUrl.trim() : undefined,
     items: itemsRaw.map((item: any, idx: number) => {
       const content = String(item?.content ?? '');
       const inferredType =

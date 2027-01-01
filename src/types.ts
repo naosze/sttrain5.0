@@ -69,6 +69,29 @@ export type Exercise = {
   allowTextHint?: boolean;
   /** Teaching guide / homework sheet data */
   teachingGuide?: TeachingGuide;
+  /** Optional Google Apps Script Web App URL embedded for student score reporting */
+  trackerUrl?: string;
+};
+
+export type TrackRecord = {
+  sessionId: string;
+  submittedAt: number;
+  submittedAtText: string;
+  studentName: string;
+  lessonId: string;
+  lessonTitle: string;
+  mode: 'receptive' | 'expressive';
+  trackerUrl?: string;
+  points: number;
+  stars: number;
+  completedCount: number;
+  totalQuestions: number;
+  firstTryCount: number;
+  firstTryRate: number;
+  wrongClicks: number;
+  durationSec: number;
+  missedDetails: string;
+  uploaded: boolean;
 };
 
 export type PdfTheme = {

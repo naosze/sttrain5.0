@@ -31,14 +31,26 @@ import {
   ExternalLink,
   Trophy,
   Camera,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Check
 } from 'lucide-react';
 import { cn, normalizeImportUrl, normalizeImportedExercise } from './lib/utils';
 import { SpeechService } from './services/speechService';
-import { Exercise, ExerciseItem, GameMode, DEFAULT_EXERCISE, AppState } from './types';
+import { Exercise, ExerciseItem, GameMode, DEFAULT_EXERCISE, AppState, TrackRecord } from './types';
 import { ExerciseLibrary } from './components/ExerciseLibrary';
 import { QRScanner } from './components/QRScanner';
 import { TeachingGuidePreviewModal } from './components/TeachingGuideModal';
+import { TrackRecordModal } from './components/TrackRecordModal';
+import {
+  formatLocalDateTime,
+  getEffectiveTrackerUrl,
+  getStudentName,
+  getVisibleStudentTrackRecords,
+  prependLocalTrackRecord,
+  setStudentName,
+  updateLocalRecordStudentName,
+  uploadSingleRecordToGas,
+} from './services/trackerService';
 
 import { DbService } from './services/dbService';
 
@@ -125,6 +137,31 @@ export default function App() {
   const [isMicChecking, setIsMicChecking] = useState(false);
   const [showGuidePreview, setShowGuidePreview] = useState(false);
   const shownGuideIdsRef = useRef<Set<string>>(new Set());
+
+  // Student progress tracking state
+  const [isTrackModalOpen, setIsTrackModalOpen] = useState(false);
+  const [trackSummaryBadge, setTrackSummaryBadge] = useState<string>('紀錄');
+  const [lastRecord, setLastRecord] = useState<TrackRecord | null>(null);
+  const [summaryStudentName, setSummaryStudentName] = useState<string>(() => getStudentName());
+  const [uploadStatusMsg, setUploadStatusMsg] = useState<string | null>(null);
+  const [isUploadingRecord, setIsUploadingRecord] = useState(false);
+  const sessionStartRef = useRef<number>(Date.now());
+  const wrongClicksRef = useRef<number>(0);
+  const wrongItemsLogRef = useRef<string[]>([]);
+  const sessionRecordedRef = useRef<boolean>(false);
+
+  const refreshTrackBadge = useCallback(() => {
+    const name = getStudentName();
+    const pts = getVisibleStudentTrackRecords().reduce((sum, r) => sum + (Number(r.points) || 0), 0);
+    if (name && pts > 0) setTrackSummaryBadge(`${name} · ${pts}分`);
+    else if (name) setTrackSummaryBadge(name);
+    else if (pts > 0) setTrackSummaryBadge(`${pts}分`);
+    else setTrackSummaryBadge('紀錄');
+  }, []);
+
+  useEffect(() => {
+    refreshTrackBadge();
+  }, [refreshTrackBadge]);
 
   // Global error handler for debugging
   useEffect(() => {
@@ -272,9 +309,75 @@ export default function App() {
 
   useEffect(() => {
     if (appState === 'playing' && currentRound === 0) {
+      sessionStartRef.current = Date.now();
+      wrongClicksRef.current = 0;
+      wrongItemsLogRef.current = [];
+      sessionRecordedRef.current = false;
+      setLastRecord(null);
+      setUploadStatusMsg(null);
       nextRound();
     }
-  }, [appState]); // Only trigger when entering playing state
+  }, [appState]);
+
+  // Auto-save student performance record when challenge finishes
+  useEffect(() => {
+    if (appState !== 'summary' || isReviewMode || sessionRecordedRef.current) return;
+    sessionRecordedRef.current = true;
+
+    const totalQ = Math.max(1, targetRounds);
+    const firstTryCount = sessionCorrect.length;
+    const firstTryRate = Math.min(100, Math.round((firstTryCount / totalQ) * 100));
+    const bonusPts = firstTryRate >= 90 && firstTryCount >= totalQ ? 20 : 0;
+    const points = firstTryCount * 10 + bonusPts;
+    const stars = firstTryRate >= 90 ? 3 : firstTryRate >= 70 ? 2 : 1;
+    const durationSec = Math.max(1, Math.round((Date.now() - sessionStartRef.current) / 1000));
+    const studentName = getStudentName();
+    const effectiveUrl = getEffectiveTrackerUrl(exercise.trackerUrl);
+    const missedDetails =
+      wrongItemsLogRef.current.length > 0
+        ? Array.from(new Set(wrongItemsLogRef.current)).slice(0, 8).join('、')
+        : '全對無錯題';
+
+    const rec: TrackRecord = {
+      sessionId: `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      submittedAt: Date.now(),
+      submittedAtText: formatLocalDateTime(),
+      studentName,
+      lessonId: exercise.id,
+      lessonTitle: exercise.exerciseName,
+      mode,
+      trackerUrl: effectiveUrl || undefined,
+      points,
+      stars,
+      completedCount: totalQ,
+      totalQuestions: totalQ,
+      firstTryCount,
+      firstTryRate,
+      wrongClicks: wrongClicksRef.current,
+      durationSec,
+      missedDetails,
+      uploaded: false,
+    };
+
+    prependLocalTrackRecord(rec);
+    setLastRecord(rec);
+    setSummaryStudentName(studentName);
+    refreshTrackBadge();
+
+    if (studentName && effectiveUrl) {
+      setIsUploadingRecord(true);
+      uploadSingleRecordToGas(rec, effectiveUrl).then((res) => {
+        setIsUploadingRecord(false);
+        if (res.ok) {
+          setLastRecord((prev) => (prev ? { ...prev, uploaded: true } : prev));
+          setUploadStatusMsg(`☁️ 已自動上傳成績給老師！（學生：${studentName}）`);
+        } else {
+          setUploadStatusMsg(`📶 已暫存本機，待上傳（${res.reason || '網絡未連線'}）`);
+        }
+        refreshTrackBadge();
+      });
+    }
+  }, [appState, isReviewMode, targetRounds, sessionCorrect.length, exercise, mode, refreshTrackBadge]);
 
   const handleCorrect = (customFeedback?: string) => {
     playSuccess();
@@ -314,6 +417,10 @@ export default function App() {
     setFeedback('wrong');
     setTotalAttempts(t => t + 1);
     setHasErroredInRound(true);
+    wrongClicksRef.current += 1;
+    if (currentTarget?.word) {
+      wrongItemsLogRef.current.push(currentTarget.word);
+    }
     SpeechService.speak(customFeedback || currentTarget?.wrongFeedback || "唔係呢個喎，再試下？");
     setTimeout(() => setFeedback(null), 1500);
   };
@@ -547,6 +654,13 @@ export default function App() {
         onClose={() => setShowGuidePreview(false)}
       />
 
+      {/* Student Progress Tracking Modal */}
+      <TrackRecordModal
+        isOpen={isTrackModalOpen}
+        onClose={() => setIsTrackModalOpen(false)}
+        onRecordsChanged={refreshTrackBadge}
+      />
+
       {/* Exercise Library Modal */}
       <ExerciseLibrary
         isOpen={isLibraryOpen}
@@ -628,6 +742,14 @@ export default function App() {
                 <TypeIcon size={18} />
               </button>
             )}
+            <button
+              onClick={() => setIsTrackModalOpen(true)}
+              className="px-2.5 py-1.5 bg-amber-50 border border-amber-200 text-amber-800 rounded-full hover:bg-amber-100 transition-all text-xs font-bold flex items-center gap-1 whitespace-nowrap"
+              title="查看積分與練習紀錄"
+            >
+              <Trophy size={14} className="text-amber-500" />
+              <span className="max-w-[96px] truncate">{trackSummaryBadge}</span>
+            </button>
             <button 
               onClick={() => setIsLibraryOpen(true)}
               className="p-2 bg-slate-200/50 text-slate-600 rounded-full hover:bg-slate-200 transition-all"
@@ -1040,16 +1162,79 @@ export default function App() {
 
             {!isReviewMode && (
               <>
-                <div className="grid grid-cols-2 gap-4 mb-8">
-                  <div className="bg-slate-50 p-6 rounded-2xl border border-slate-100">
-                    <p className="text-sm font-bold text-slate-400 uppercase mb-1">得分</p>
-                    <p className="text-4xl font-display font-bold text-primary">{Math.round((sessionCorrect.length/Math.max(1, targetRounds))*100)}%</p>
+                <div className="grid grid-cols-3 gap-3 mb-5">
+                  <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                    <p className="text-xs font-bold text-slate-400 uppercase mb-1">首答正確率</p>
+                    <p className="text-3xl font-display font-bold text-primary">{Math.round((sessionCorrect.length/Math.max(1, targetRounds))*100)}%</p>
                   </div>
-                  <div className="bg-slate-50 p-6 rounded-2xl border border-slate-100">
-                    <p className="text-sm font-bold text-slate-400 uppercase mb-1">正確</p>
-                    <p className="text-4xl font-display font-bold text-secondary">{sessionCorrect.length}</p>
+                  <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                    <p className="text-xs font-bold text-slate-400 uppercase mb-1">答對題數</p>
+                    <p className="text-3xl font-display font-bold text-secondary">{sessionCorrect.length}/{targetRounds}</p>
+                  </div>
+                  <div className="bg-amber-50 p-4 rounded-2xl border border-amber-200">
+                    <p className="text-xs font-bold text-amber-700 uppercase mb-1">獲得積分</p>
+                    <p className="text-3xl font-display font-bold text-amber-600">+{lastRecord?.points ?? sessionCorrect.length * 10}</p>
                   </div>
                 </div>
+
+                {/* Student Tracking Save / Cloud Upload Box */}
+                {lastRecord && (
+                  <div className="mb-6 bg-blue-50/70 border border-blue-200 rounded-2xl p-4 text-xs space-y-2">
+                    <div className="font-bold text-blue-900">
+                      {'⭐'.repeat(lastRecord.stars)} 本次紀錄已儲存至「我的積分紀錄」
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <input
+                        type="text"
+                        value={summaryStudentName}
+                        onChange={(e) => setSummaryStudentName(e.target.value)}
+                        placeholder="輸入學生代號 (例：S01_小明)"
+                        className="px-3 py-1.5 rounded-lg border border-blue-300 bg-white text-slate-800 font-bold w-48"
+                      />
+                      <button
+                        type="button"
+                        disabled={isUploadingRecord}
+                        onClick={async () => {
+                          const nm = summaryStudentName.trim();
+                          if (!nm) return;
+                          setStudentName(nm);
+                          updateLocalRecordStudentName(lastRecord.sessionId, nm);
+                          const updatedRec = { ...lastRecord, studentName: nm };
+                          setLastRecord(updatedRec);
+                          refreshTrackBadge();
+                          const url = getEffectiveTrackerUrl(exercise.trackerUrl);
+                          if (url) {
+                            setIsUploadingRecord(true);
+                            const res = await uploadSingleRecordToGas(updatedRec, url);
+                            setIsUploadingRecord(false);
+                            if (res.ok) {
+                              setLastRecord({ ...updatedRec, uploaded: true });
+                              setUploadStatusMsg(`☁️ 已成功上傳成績給老師！（學生：${nm}）`);
+                            } else {
+                              setUploadStatusMsg(`📶 已暫存本機（${res.reason || '待上傳'}）`);
+                            }
+                            refreshTrackBadge();
+                          } else {
+                            setUploadStatusMsg(`💾 已儲存本機紀錄（學生：${nm}）`);
+                          }
+                        }}
+                        className="px-3.5 py-1.5 rounded-lg bg-blue-600 text-white font-bold hover:bg-blue-700 disabled:opacity-50"
+                      >
+                        {getEffectiveTrackerUrl(exercise.trackerUrl) ? '儲存並上傳' : '儲存姓名'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsTrackModalOpen(true)}
+                        className="px-3 py-1.5 rounded-lg bg-white border border-blue-300 text-blue-700 font-bold hover:bg-blue-50"
+                      >
+                        查看紀錄
+                      </button>
+                    </div>
+                    {uploadStatusMsg && (
+                      <p className="font-bold text-emerald-700">{uploadStatusMsg}</p>
+                    )}
+                  </div>
+                )}
 
                 {/* Review Gallery */}
                 <div className="space-y-6 mb-8 text-left max-h-[40vh] overflow-y-auto px-2 py-1 scrollbar-hide">
@@ -1150,14 +1335,14 @@ export default function App() {
                   className={cn(
                     "bg-white rounded-3xl border-4 flex flex-col items-center justify-center p-4 shadow-sm transition-all relative overflow-hidden",
                     isReviewMode ? "min-h-[60vh] cursor-default" : mode === 'receptive' ? "min-h-[25vh] sm:min-h-[35vh]" : "min-h-[40vh] cursor-default",
-                    !isReviewMode && feedback === 'correct' && item?.word === currentTarget?.word ? "border-green-500 bg-green-50" : 
+                    !isReviewMode && feedback === 'correct' && item?.word === currentTarget?.word ? "border-green-500 bg-white" : 
                     !isReviewMode && feedback === 'wrong' && item?.word !== currentTarget?.word ? "border-red-200 opacity-50" :
                     "border-slate-100"
                   )}
                 >
                   <div className="flex-grow flex items-center justify-center w-full h-full overflow-hidden p-6">
                     <div className={cn(
-                      "flex items-center justify-center w-full h-full",
+                      "relative flex items-center justify-center w-full h-full",
                       isReviewMode ? "max-h-[50vh] max-w-[80vw]" : ""
                     )}>
                       {item?.type === 'emoji' ? (
@@ -1173,6 +1358,17 @@ export default function App() {
                           referrerPolicy="no-referrer" 
                         />
                       )}
+
+                      {!isReviewMode && feedback === 'correct' && item?.word === currentTarget?.word && (
+                        <motion.div
+                          initial={{ scale: 0 }}
+                          animate={{ scale: 1 }}
+                          transition={{ type: 'spring', stiffness: 400, damping: 22 }}
+                          className="absolute bottom-2 right-2 w-10 h-10 rounded-full bg-green-500 text-white border-2 border-white shadow-lg flex items-center justify-center"
+                        >
+                          <Check size={24} strokeWidth={3} />
+                        </motion.div>
+                      )}
                     </div>
                   </div>
                   
@@ -1181,16 +1377,6 @@ export default function App() {
                       "font-bold text-slate-700 mt-2",
                       !isReviewMode && mode === 'receptive' && optionsCount > 4 ? "text-xl sm:text-2xl" : "text-2xl sm:text-3xl"
                     )}>{item?.word}</span>
-                  )}
-                  
-                  {!isReviewMode && feedback === 'correct' && item?.word === currentTarget?.word && (
-                    <motion.div 
-                      initial={{ scale: 0 }}
-                      animate={{ scale: 1 }}
-                      className="absolute inset-0 bg-green-500/10 flex items-center justify-center"
-                    >
-                      <CheckCircle2 size={80} className="text-green-500" />
-                    </motion.div>
                   )}
                 </motion.button>
               ))}

@@ -32,6 +32,7 @@ import {
   getTgGoalSummaryLines,
   normalizeTeachingGuide,
 } from './teachingGuide';
+import { getAutoEmbedTracker, getSavedGasUrl } from './trackerService';
 
 function safeFileName(name: string): string {
   return (name || 'speechtrain_exercise')
@@ -67,7 +68,10 @@ function getTitleScale(scale: PdfExportOptions['fontTitleScale']): number {
  * 1. Export packed JSON (`@a:i1` image deduplication)
  */
 export function exportExerciseJson(exercise: Exercise) {
-  const packed = packExerciseAssets(exercise);
+  const autoUrl = getAutoEmbedTracker() ? getSavedGasUrl() : '';
+  const withTracker: Exercise =
+    autoUrl && !exercise.trackerUrl ? { ...exercise, trackerUrl: autoUrl } : exercise;
+  const packed = packExerciseAssets(withTracker);
   const blob = new Blob([JSON.stringify(packed, null, 2)], {
     type: 'application/json;charset=utf-8',
   });
