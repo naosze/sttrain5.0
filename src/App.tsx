@@ -34,7 +34,9 @@ import {
   Image as ImageIcon,
   Check,
   Play,
-  Square
+  Square,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
 import { cn, normalizeImportUrl, normalizeImportedExercise } from './lib/utils';
 import { SpeechService } from './services/speechService';
@@ -130,7 +132,14 @@ export default function App() {
   const [sessionCorrect, setSessionCorrect] = useState<ExerciseItem[]>([]);
   const [sessionWrong, setSessionWrong] = useState<ExerciseItem[]>([]);
   const [hasErroredInRound, setHasErroredInRound] = useState(false);
-  const [aiFeedback, setAiFeedback] = useState<{ score: number; feedback: string } | null>(null);
+  const [aiFeedback, setAiFeedback] = useState<{
+    grade: 'A' | 'B' | 'C' | 'D';
+    matchRate: number;
+    score: number;
+    feedback: string;
+    confusedWith?: string;
+    manual?: boolean;
+  } | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [importUrl, setImportUrl] = useState('');
   const [isDownloading, setIsDownloading] = useState(false);
@@ -145,8 +154,80 @@ export default function App() {
   const shownGuideIdsRef = useRef<Set<string>>(new Set());
   const [recordedAudioUrl, setRecordedAudioUrl] = useState<string | null>(null);
   const [isVoiceRecording, setIsVoiceRecording] = useState(false);
+  const [showManualScoreCard, setShowManualScoreCard] = useState(false);
+  const [listenSeconds, setListenSeconds] = useState(0);
   const recordedAudioRef = useRef<HTMLAudioElement | null>(null);
   const isIOSRef = useRef<boolean>(SpeechService.isIOSLike());
+  const transcriptBufferRef = useRef<string>('');
+  const alternativesBufferRef = useRef<string[]>([]);
+  const roundScoredOutcomeRef = useRef<'correct' | 'wrong' | null>(null);
+  const hasFinalizedAttemptRef = useRef<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fullscreenSupported, setFullscreenSupported] = useState(false);
+
+  // Fullscreen API support & sync (desktop, Android, iPad)
+  useEffect(() => {
+    const doc = document as any;
+    const el = document.documentElement as any;
+    setFullscreenSupported(!!(el.requestFullscreen || el.webkitRequestFullscreen));
+    const onFsChange = () => {
+      setIsFullscreen(!!(doc.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+    };
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    const doc = document as any;
+    const el = document.documentElement as any;
+    try {
+      if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+        if (doc.exitFullscreen) await doc.exitFullscreen();
+        else if (doc.webkitExitFullscreen) doc.webkitExitFullscreen();
+      } else {
+        if (el.requestFullscreen) await el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+      }
+    } catch (err) {
+      console.warn('Fullscreen toggle failed:', err);
+    }
+  }, []);
+
+  // Automatically release microphone & audio resources when leaving app, hiding tab, or exiting playing screen
+  useEffect(() => {
+    const handleExit = () => {
+      isRecordingRef.current = false;
+      setIsListening(false);
+      setIsVoiceRecording(false);
+      SpeechService.releaseAllMedia();
+    };
+    const handleVisibility = () => {
+      if (document.hidden) handleExit();
+    };
+    window.addEventListener('pagehide', handleExit);
+    window.addEventListener('beforeunload', handleExit);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', handleExit);
+      window.removeEventListener('beforeunload', handleExit);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      SpeechService.releaseAllMedia();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (appState !== 'playing') {
+      isRecordingRef.current = false;
+      setIsListening(false);
+      setIsVoiceRecording(false);
+      setShowManualScoreCard(false);
+      SpeechService.releaseAllMedia();
+    }
+  }, [appState]);
 
   // Student progress tracking state
   const [isTrackModalOpen, setIsTrackModalOpen] = useState(false);
@@ -300,6 +381,11 @@ export default function App() {
     setIsAnalyzing(false);
     setRecognizedText('');
     setHasErroredInRound(false);
+    setShowManualScoreCard(false);
+    setListenSeconds(0);
+    roundScoredOutcomeRef.current = null;
+    transcriptBufferRef.current = '';
+    alternativesBufferRef.current = [];
     setRecordedAudioUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return null;
@@ -603,148 +689,294 @@ export default function App() {
     }
   }, [recordedAudioUrl]);
 
-  const toggleStandaloneRecording = async () => {
-    if (isVoiceRecording) {
-      setIsVoiceRecording(false);
-      const url = await SpeechService.stopAudioRecording();
-      if (url) {
-        updateRecordedUrl(url);
-        setStatus('錄音完成，可以按「播返」重聽！');
-      }
+  // Live recording / listening elapsed timer
+  useEffect(() => {
+    if (!isListening && !isVoiceRecording) {
       return;
     }
-    if (!SpeechService.isRecordingSupported()) {
-      setStatus('此瀏覽器不支援錄音重聽');
-      return;
-    }
-    const ok = await SpeechService.startAudioRecording();
-    if (ok) {
-      setIsVoiceRecording(true);
-      setStatus('正在錄音... 再按一次停止');
-    } else {
-      setStatus('未能使用麥克風錄音');
-    }
+    setListenSeconds(0);
+    const id = window.setInterval(() => {
+      setListenSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isListening, isVoiceRecording]);
+
+  const formatTimer = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
-  const startListening = () => {
-    if (!currentTarget || isRecordingRef.current) return;
+  const finalizeSpeechAttempt = useCallback(async () => {
+    if (hasFinalizedAttemptRef.current) return;
+    hasFinalizedAttemptRef.current = true;
 
+    isRecordingRef.current = false;
+    setIsListening(false);
+    SpeechService.stopVolumeMonitoring();
+    setVolume(0);
+
+    if (!isIOSRef.current) {
+      const url = await SpeechService.stopAudioRecording();
+      if (url) updateRecordedUrl(url);
+    }
+
+    const fullText = transcriptBufferRef.current.trim();
+    const candidates =
+      alternativesBufferRef.current.length > 0
+        ? alternativesBufferRef.current
+        : fullText
+        ? [fullText]
+        : [];
+
+    if (!currentTarget) return;
+
+    if (!fullText && candidates.length === 0) {
+      setShowManualScoreCard(true);
+      setStatus('未偵測到文字，可重聽錄音或手動評分');
+      return;
+    }
+
+    setIsAnalyzing(true);
+    setStatus('正在配對圖卡並分析...');
+
+    try {
+      const otherWords = (exercise.items || [])
+        .filter((it) => it.id !== currentTarget.id && !it.hidden)
+        .map((it) => it.word);
+      const analysis = SpeechService.compareArticulationAlternatives(
+        candidates,
+        currentTarget.word,
+        otherWords
+      );
+      const shownText = analysis.matchedText || fullText;
+      setRecognizedText(shownText);
+      setAiFeedback({
+        grade: analysis.grade,
+        matchRate: analysis.matchRate,
+        score: analysis.score,
+        feedback: analysis.feedback,
+        confusedWith: analysis.confusedWith,
+      });
+      setShowManualScoreCard(true);
+
+      if (analysis.isMatch) {
+        roundScoredOutcomeRef.current = 'correct';
+        handleCorrect(analysis.feedback);
+      } else {
+        roundScoredOutcomeRef.current = 'wrong';
+        handleWrong(analysis.feedback);
+        setStatus(`辨識結果：${shownText}（${analysis.grade} 級 · ${analysis.matchRate}%）`);
+      }
+    } finally {
+      setIsAnalyzing(false);
+    }
+  }, [currentTarget, exercise.items, updateRecordedUrl, handleCorrect, handleWrong]);
+
+  const startListening = async () => {
+    if (!currentTarget || isRecordingRef.current || isVoiceRecording) return;
+
+    playClick();
+    hasFinalizedAttemptRef.current = false;
+    roundScoredOutcomeRef.current = null;
+    transcriptBufferRef.current = '';
+    alternativesBufferRef.current = [];
+    setRecognizedText('');
+    setAiFeedback(null);
+    setFeedback(null);
+    setShowManualScoreCard(false);
+    updateRecordedUrl(null);
+
+    // Fallback: if Web Speech API is unavailable, use the single button as pure voice recorder
     if (!SpeechService.isRecognitionSupported()) {
-      setStatus('此瀏覽器不支援即時語音辨識，可使用錄音或手動評分');
+      if (!SpeechService.isRecordingSupported()) {
+        setShowManualScoreCard(true);
+        setStatus('此瀏覽器不支援語音辨識，請使用手動評分');
+        return;
+      }
+      const ok = await SpeechService.startAudioRecording();
+      if (ok) {
+        setIsVoiceRecording(true);
+        setStatus('正在錄音... 講完再按一次完成');
+      } else {
+        setShowManualScoreCard(true);
+        setStatus('未能使用麥克風，請使用手動評分');
+      }
       return;
     }
 
     isRecordingRef.current = true;
     setIsListening(true);
-    setRecognizedText('');
-    setAiFeedback(null);
-    updateRecordedUrl(null);
-    setStatus('正在聽你說話...');
+    setStatus('正在聆聽... 講完再按一次完成');
 
-    // Avoid simultaneous getUserMedia / MediaRecorder on iOS/iPad Safari so Web Speech API isn't silenced
+    // Desktop / Android: run continuous STT + MediaRecorder + volume bar together
+    // iOS / iPadOS Safari: run continuous STT alone to avoid mic contention silencing recognition
     if (!isIOSRef.current) {
       SpeechService.startVolumeMonitoring((v) => setVolume(v));
       SpeechService.startAudioRecording().catch(() => {});
     }
 
     SpeechService.startRecognition(
-      (result, isFinal, alternatives) => {
-        if (isFinal) {
-          handleRecognitionResult(result, alternatives);
-        } else {
-          setRecognizedText(result);
+      (fullText, isFinal, alternatives) => {
+        transcriptBufferRef.current = fullText;
+        if (isFinal && alternatives && alternatives.length > 0) {
+          const merged = Array.from(
+            new Set([fullText, ...alternatives, ...alternativesBufferRef.current].filter(Boolean))
+          );
+          alternativesBufferRef.current = merged.slice(0, 10);
+        }
+        setRecognizedText(fullText);
+      },
+      () => {
+        // Browser auto-ended recognition (e.g., silence timeout or after stop())
+        if (!hasFinalizedAttemptRef.current) {
+          finalizeSpeechAttempt();
         }
       },
-      async () => {
-        isRecordingRef.current = false;
-        setIsListening(false);
-        SpeechService.stopVolumeMonitoring();
-        setVolume(0);
-        if (!isIOSRef.current) {
-          const url = await SpeechService.stopAudioRecording();
-          if (url) updateRecordedUrl(url);
-        }
-      },
-      async (error) => {
+      (error) => {
         const errorMsg = typeof error === 'string' ? error : (error as any)?.message || 'unknown';
-        isRecordingRef.current = false;
-        setIsListening(false);
-        SpeechService.stopVolumeMonitoring();
-        setVolume(0);
-        if (!isIOSRef.current) {
-          const url = await SpeechService.stopAudioRecording();
-          if (url) updateRecordedUrl(url);
-        }
         if (errorMsg === 'aborted') {
+          if (!hasFinalizedAttemptRef.current) {
+            finalizeSpeechAttempt();
+          }
           return;
         }
         if (errorMsg === 'no-speech') {
-          setStatus('聽不到聲音，請再試一次');
-        } else if (errorMsg === 'not-allowed' || errorMsg.includes('permission')) {
-          setStatus('未能使用麥克風，可改用下方手動評分按鈕');
-        } else if (errorMsg === 'not-supported') {
-          setStatus('此瀏覽器不支援即時語音辨識，可使用下方評分按鈕');
-        } else {
-          setStatus('語音識別出錯，請再試一次');
+          // Keep waiting gently unless user tapped finish
+          if (!hasFinalizedAttemptRef.current && isRecordingRef.current) {
+            finalizeSpeechAttempt();
+          }
+          return;
         }
-      }
+        hasFinalizedAttemptRef.current = true;
+        isRecordingRef.current = false;
+        setIsListening(false);
+        SpeechService.stopVolumeMonitoring();
+        setVolume(0);
+        if (!isIOSRef.current) {
+          SpeechService.stopAudioRecording().then((url) => {
+            if (url) updateRecordedUrl(url);
+          });
+        }
+        setShowManualScoreCard(true);
+        if (errorMsg === 'not-allowed' || errorMsg.includes('permission')) {
+          setStatus('未能使用麥克風，請用下方手動評分');
+        } else if (errorMsg === 'not-supported') {
+          setStatus('此瀏覽器不支援即時語音辨識，請用下方手動評分');
+        } else {
+          setStatus('語音識別中斷，可再試或手動評分');
+        }
+      },
+      { continuous: true }
     );
   };
 
-  const handleRecognitionResult = (result: string, alternatives?: string[]) => {
-    if (!result && (!alternatives || alternatives.length === 0)) {
-      setStatus('聽不到聲音，請再試一次或大聲一點');
+  const stopAndScore = async () => {
+    if (isVoiceRecording) {
+      playClick();
+      setIsVoiceRecording(false);
+      const url = await SpeechService.stopAudioRecording();
+      if (url) {
+        updateRecordedUrl(url);
+      }
+      setShowManualScoreCard(true);
+      setStatus('錄音完成，可重聽或選擇 A/B/C/D 評級');
       return;
     }
-    const candidates = alternatives && alternatives.length > 0 ? alternatives : [result];
-    setRecognizedText(result || candidates[0]);
-    if (!currentTarget) return;
 
-    setIsAnalyzing(true);
-    setStatus('正在分析發音...');
-
-    try {
-      const analysis = SpeechService.compareArticulationAlternatives(candidates, currentTarget.word);
-      const currentFeedback = analysis.feedback;
-      const shownText = analysis.matchedText || result;
-      setRecognizedText(shownText);
-      setAiFeedback({
-        score: analysis.score,
-        feedback: currentFeedback,
-      });
-
-      if (analysis.isMatch) {
-        handleCorrect(currentFeedback);
-      } else {
-        handleWrong(currentFeedback);
-        setStatus(`辨識結果：${shownText}（得分：${analysis.score}）`);
-      }
-    } finally {
-      setIsAnalyzing(false);
-    }
-  };
-
-  const applyManualScore = (scoreVal: number, fb: string, isCorrect: boolean) => {
+    if (!isRecordingRef.current && !isListening) return;
     playClick();
-    setRecognizedText('');
-    setAiFeedback({ score: scoreVal, feedback: fb });
-    if (isCorrect) {
-      handleCorrect(fb);
-    } else {
-      handleWrong(fb);
-      setStatus(`${fb}（得分：${scoreVal}）`);
-    }
-  };
-
-  const stopListening = async () => {
+    // Stop recognition first; let final chunk flush briefly before scoring
     isRecordingRef.current = false;
     setIsListening(false);
     SpeechService.stopVolumeMonitoring();
     setVolume(0);
     SpeechService.stopRecognition();
-    if (!isIOSRef.current) {
-      const url = await SpeechService.stopAudioRecording();
-      if (url) updateRecordedUrl(url);
+    window.setTimeout(() => {
+      if (!hasFinalizedAttemptRef.current) {
+        finalizeSpeechAttempt();
+      }
+    }, 350);
+  };
+
+  const toggleListening = () => {
+    if (isListening || isVoiceRecording) {
+      stopAndScore();
+    } else {
+      startListening();
+    }
+  };
+
+  const applyManualScore = (
+    grade: 'A' | 'B' | 'C' | 'D',
+    scoreVal: number,
+    fb: string,
+    isCorrect: boolean
+  ) => {
+    playClick();
+    const prevOutcome = roundScoredOutcomeRef.current;
+    const matchRate = grade === 'A' ? 100 : grade === 'B' ? 90 : grade === 'C' ? 60 : 30;
+    setAiFeedback({
+      grade,
+      matchRate,
+      score: scoreVal,
+      feedback: fb,
+      manual: true,
+    });
+    setShowManualScoreCard(true);
+
+    // Avoid double-counting if teacher overrides an already auto-scored attempt
+    if (prevOutcome === 'correct' && !isCorrect) {
+      setScore((s) => Math.max(0, s - 1));
+      setHasErroredInRound(true);
+      wrongClicksRef.current += 1;
+      if (currentTarget) {
+        setSessionCorrect((prev) => prev.filter((i) => i.id !== currentTarget.id));
+        setSessionWrong((prev) =>
+          prev.some((i) => i.id === currentTarget.id) ? prev : [...prev, currentTarget]
+        );
+      }
+      setFeedback('wrong');
+      SpeechService.speak(fb);
+      setStatus(`${fb}（已手動改為 ${grade} 級）`);
+      roundScoredOutcomeRef.current = 'wrong';
+      return;
+    }
+
+    if (prevOutcome === 'wrong' && isCorrect) {
+      setScore((s) => s + 1);
+      if (currentTarget) {
+        setSessionWrong((prev) => prev.filter((i) => i.id !== currentTarget.id));
+        setSessionCorrect((prev) =>
+          prev.some((i) => i.id === currentTarget.id) ? prev : [...prev, currentTarget]
+        );
+      }
+      setFeedback('correct');
+      confetti({
+        particleCount: 80,
+        spread: 65,
+        origin: { y: 0.6 },
+        colors: ['#FF6B6B', '#4ECDC4', '#FFE66D'],
+      });
+      SpeechService.speak(fb);
+      setStatus(`${fb}（已手動改為 ${grade} 級）`);
+      roundScoredOutcomeRef.current = 'correct';
+      return;
+    }
+
+    if (prevOutcome === (isCorrect ? 'correct' : 'wrong')) {
+      setStatus(`${fb}（已調整為 ${grade} 級）`);
+      SpeechService.speak(fb);
+      return;
+    }
+
+    // First score for this attempt
+    roundScoredOutcomeRef.current = isCorrect ? 'correct' : 'wrong';
+    if (isCorrect) {
+      handleCorrect(fb);
+    } else {
+      handleWrong(fb);
+      setStatus(`${fb}（${grade} 級）`);
     }
   };
 
@@ -895,6 +1127,16 @@ export default function App() {
               <Trophy size={14} className="text-amber-500" />
               <span className="max-w-[96px] truncate">{trackSummaryBadge}</span>
             </button>
+            {fullscreenSupported && (
+              <button
+                onClick={toggleFullscreen}
+                className="p-2 bg-slate-200/50 text-slate-600 rounded-full hover:bg-slate-200 transition-all"
+                title={isFullscreen ? '離開全螢幕' : '全螢幕'}
+                aria-label={isFullscreen ? '離開全螢幕' : '全螢幕'}
+              >
+                {isFullscreen ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
+              </button>
+            )}
             <button 
               onClick={() => setIsLibraryOpen(true)}
               className="p-2 bg-slate-200/50 text-slate-600 rounded-full hover:bg-slate-200 transition-all"
@@ -1476,130 +1718,231 @@ export default function App() {
           />
         )}
 
-      {/* Speech Recognition Overlay for Expressive Mode */}
+      {/* Compact Bottom-Docked Speech Recognition, Replay & A/B/C/D Panel (keeps picture unobstructed) */}
       <AnimatePresence>
-        {appState === 'playing' && mode === 'expressive' && !isReviewMode && (isListening || recognizedText || aiFeedback) && (
-          <motion.div 
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => {
-              if (!isListening) {
-                setRecognizedText('');
-                setAiFeedback(null);
-                setFeedback(null);
-              }
-            }}
-            className={cn(
-              "fixed inset-0 z-[60] flex items-center justify-center p-6 bg-slate-900/10 backdrop-blur-[2px]",
-              isListening ? "pointer-events-none" : "pointer-events-auto cursor-pointer"
-            )}
-          >
-            <div className="flex flex-col items-center gap-6 w-full max-w-md pointer-events-auto">
-              {/* Volume Visualizer (on iOS Safari, show gentle pulsing dot to avoid mic conflict) */}
-              {isListening && (
-                <motion.div 
-                  initial={{ opacity: 0, scale: 0.9 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  className="bg-white/40 backdrop-blur-md px-6 py-3 rounded-full border border-white/20 flex items-center gap-4 shadow-xl"
+        {appState === 'playing' &&
+          mode === 'expressive' &&
+          !isReviewMode &&
+          (isListening || isVoiceRecording || showManualScoreCard || aiFeedback) && (
+            <div className="fixed bottom-[76px] left-0 right-0 z-[60] flex justify-center px-3 pointer-events-none">
+              {isListening || isVoiceRecording ? (
+                /* Compact 1-row active listening bar so the entire picture stays visible */
+                <motion.div
+                  initial={{ opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 12 }}
+                  className="pointer-events-auto w-full max-w-xl bg-white/95 border-2 border-red-200 rounded-2xl shadow-xl px-3.5 py-2 flex items-center gap-3"
                 >
-                  {isIOSRef.current ? (
-                    <div className="w-3 h-3 rounded-full bg-red-500 animate-ping" />
+                  {isIOSRef.current || isVoiceRecording ? (
+                    <div className="w-2.5 h-2.5 rounded-full bg-red-500 animate-ping shrink-0" />
                   ) : (
-                    <div className="flex gap-1.5 items-end h-6">
-                      {[...Array(12)].map((_, i) => (
-                        <motion.div 
+                    <div className="flex gap-0.5 items-end h-5 shrink-0">
+                      {[...Array(6)].map((_, i) => (
+                        <motion.div
                           key={i}
-                          animate={{ 
-                            height: Math.max(6, (volume / 100) * 24 * (0.5 + Math.random() * 0.5)),
-                            backgroundColor: volume > 15 ? '#ef4444' : '#fca5a5'
+                          animate={{
+                            height: Math.max(4, (volume / 100) * 18 * (0.5 + Math.random() * 0.5)),
+                            backgroundColor: volume > 15 ? '#ef4444' : '#fca5a5',
                           }}
-                          className="w-2 rounded-full transition-colors"
+                          className="w-1 rounded-full"
                         />
                       ))}
                     </div>
                   )}
-                  <span className="text-sm font-black text-red-600 drop-shadow-sm">
-                    {isIOSRef.current ? "正在聆聽..." : volume > 15 ? "正在接收聲音..." : "請大聲一點"}
-                  </span>
-                </motion.div>
-              )}
 
-              {/* Recognition Result Box */}
-              {(recognizedText || isListening || aiFeedback) && (
-                <motion.div 
-                  initial={{ opacity: 0, y: 20, scale: 0.9 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  className="bg-white/80 backdrop-blur-xl px-8 py-6 rounded-[2.5rem] shadow-2xl border-4 border-primary/20 font-bold text-primary flex flex-col items-center gap-4 w-full"
+                  <div className="flex-1 min-w-0">
+                    <p
+                      className={cn(
+                        'truncate text-sm sm:text-base font-bold',
+                        recognizedText ? 'text-slate-900' : 'text-slate-400 italic'
+                      )}
+                    >
+                      {recognizedText || (isVoiceRecording ? '正在錄音…' : '正在聆聽，請望住圖卡讀…')}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={stopAndScore}
+                    className="shrink-0 px-3.5 py-2 rounded-xl bg-red-500 hover:bg-red-600 text-white font-black text-xs sm:text-sm shadow flex items-center gap-1.5 cursor-pointer active:scale-95 transition"
+                  >
+                    <Square size={14} fill="currentColor" />
+                    <span>完成</span>
+                    <span className="tabular-nums opacity-90">{formatTimer(listenSeconds)}</span>
+                  </button>
+                </motion.div>
+              ) : (
+                /* Compact bottom result / replay / manual A-B-C-D card */
+                <motion.div
+                  initial={{ opacity: 0, y: 16 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 16 }}
+                  className="pointer-events-auto w-full max-w-xl bg-white/95 border-2 border-primary/25 rounded-2xl shadow-2xl px-4 py-3 space-y-2.5"
                 >
-                  <div className="flex items-center justify-between w-full border-b border-primary/10 pb-3 mb-1">
-                    <div className="flex items-center gap-2 text-slate-500 text-[11px] font-black uppercase tracking-[0.2em]">
-                      <Mic size={14} className="text-primary" />
-                      <span>即時語音辨識</span>
-                    </div>
-                    {isListening && (
-                      <div className="flex items-center gap-2 px-3 py-1 bg-green-500/20 rounded-full">
-                        <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse" />
-                        <span className="text-[10px] text-green-700 font-black uppercase">LIVE</span>
+                  {/* Row 1: Grade + match rate + transcript + close */}
+                  <div className="flex items-center gap-3">
+                    {aiFeedback ? (
+                      <div
+                        className={cn(
+                          'w-11 h-11 rounded-xl shrink-0 flex items-center justify-center text-2xl font-black text-white shadow-sm',
+                          aiFeedback.grade === 'A'
+                            ? 'bg-emerald-500'
+                            : aiFeedback.grade === 'B'
+                            ? 'bg-lime-500'
+                            : aiFeedback.grade === 'C'
+                            ? 'bg-amber-500'
+                            : 'bg-red-500'
+                        )}
+                      >
+                        {aiFeedback.grade}
+                      </div>
+                    ) : (
+                      <div className="w-11 h-11 rounded-xl shrink-0 flex items-center justify-center bg-slate-100 text-slate-500">
+                        <Mic size={18} />
                       </div>
                     )}
-                  </div>
-                  
-                  {recognizedText || isListening ? (
-                    <div className="relative w-full">
-                      <p className={`text-4xl sm:text-5xl text-center leading-tight transition-all duration-200 drop-shadow-sm ${recognizedText ? 'text-slate-900' : 'text-slate-400/60 italic text-2xl'}`}>
-                        {recognizedText || "正在聽你說..."}
-                      </p>
-                    </div>
-                  ) : null}
 
-                  {isAnalyzing && (
-                    <div className="w-full flex flex-col items-center gap-2 py-1">
-                      <span className="text-xs text-primary font-bold animate-pulse tracking-wider">正在分析發音...</span>
-                    </div>
-                  )}
-
-                  {/* Tiered Feedback */}
-                  {aiFeedback && (
-                    <motion.div 
-                      initial={{ opacity: 0, height: 0 }}
-                      animate={{ opacity: 1, height: 'auto' }}
-                      className="w-full pt-4 border-t border-primary/10 flex flex-col items-center gap-3"
-                    >
-                      <div className="flex items-center gap-6 w-full justify-center">
-                        <div className="flex flex-col items-center">
-                          <span className="text-[11px] text-slate-500 font-black uppercase tracking-widest mb-1">評分</span>
-                          <div className={`text-4xl font-black ${aiFeedback.score >= 90 ? 'text-green-600' : aiFeedback.score >= 60 ? 'text-orange-500' : 'text-red-500'}`}>
-                            {aiFeedback.score}
-                          </div>
-                        </div>
-                        <div className="h-12 w-px bg-primary/10" />
-                        <div className="flex-1 text-center">
-                          <span className="text-[11px] text-slate-500 font-black uppercase tracking-widest block mb-1">評語</span>
-                          <p className="text-xl text-slate-800 font-black leading-relaxed">
-                            {aiFeedback.feedback}
-                          </p>
-                        </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {aiFeedback ? (
+                          <>
+                            <span className="text-sm font-black text-slate-800">
+                              {aiFeedback.feedback}
+                            </span>
+                            <span className="text-xs font-black text-primary tabular-nums">
+                              吻合 {aiFeedback.matchRate}%
+                            </span>
+                            {aiFeedback.manual && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 font-bold">
+                                手動
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-sm font-bold text-slate-700">
+                            {isAnalyzing ? '正在配對圖卡…' : '選擇評級或重聽錄音'}
+                          </span>
+                        )}
                       </div>
-                      {recordedAudioUrl && !isListening && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            playRecordedAudio();
-                          }}
-                          className="mt-1 px-4 py-1.5 rounded-full bg-blue-50 border border-blue-200 text-blue-700 text-xs font-bold hover:bg-blue-100 inline-flex items-center gap-1.5"
-                        >
-                          <Play size={13} /> 播返自己把聲
-                        </button>
+                      {recognizedText && (
+                        <p className="text-xs text-slate-600 truncate">
+                          辨識：「<b className="text-slate-900">{recognizedText}</b>」
+                          {currentTarget ? ` ｜ 目標：${currentTarget.word}` : ''}
+                        </p>
                       )}
-                    </motion.div>
-                  )}
+                      {aiFeedback?.confusedWith && (
+                        <p className="text-[11px] font-bold text-amber-700 truncate">
+                          似「{aiFeedback.confusedWith}」，目標係「{currentTarget?.word}」
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowManualScoreCard(false);
+                        setAiFeedback(null);
+                        setRecognizedText('');
+                      }}
+                      className="p-1.5 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-700 shrink-0"
+                      aria-label="關閉"
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+
+                  {/* Row 2: Replay + A/B/C/D manual override + retry / next */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+                    {recordedAudioUrl && (
+                      <button
+                        type="button"
+                        onClick={playRecordedAudio}
+                        className="px-2.5 py-1.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-700 text-xs font-bold hover:bg-blue-100 inline-flex items-center gap-1 shrink-0"
+                      >
+                        <Play size={12} /> 重聽
+                      </button>
+                    )}
+
+                    <div className="flex items-center gap-1 flex-1 min-w-[160px]">
+                      <button
+                        type="button"
+                        onClick={() => applyManualScore('A', 100, '完全正確！', true)}
+                        className={cn(
+                          'flex-1 py-1.5 rounded-lg text-xs font-black text-white transition active:scale-95',
+                          aiFeedback?.grade === 'A'
+                            ? 'bg-emerald-600 ring-2 ring-emerald-300'
+                            : 'bg-emerald-500 hover:bg-emerald-600'
+                        )}
+                      >
+                        A✓
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyManualScore('B', 90, '再加油！', true)}
+                        className={cn(
+                          'flex-1 py-1.5 rounded-lg text-xs font-black text-white transition active:scale-95',
+                          aiFeedback?.grade === 'B'
+                            ? 'bg-lime-600 ring-2 ring-lime-300'
+                            : 'bg-lime-500 hover:bg-lime-600'
+                        )}
+                      >
+                        B
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyManualScore('C', 60, '繼續努力！', false)}
+                        className={cn(
+                          'flex-1 py-1.5 rounded-lg text-xs font-black text-white transition active:scale-95',
+                          aiFeedback?.grade === 'C'
+                            ? 'bg-amber-600 ring-2 ring-amber-300'
+                            : 'bg-amber-500 hover:bg-amber-600'
+                        )}
+                      >
+                        C
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyManualScore('D', 30, '再試下啦！', false)}
+                        className={cn(
+                          'flex-1 py-1.5 rounded-lg text-xs font-black text-white transition active:scale-95',
+                          aiFeedback?.grade === 'D'
+                            ? 'bg-red-600 ring-2 ring-red-300'
+                            : 'bg-red-500 hover:bg-red-600'
+                        )}
+                      >
+                        D
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowManualScoreCard(false);
+                        setAiFeedback(null);
+                        setRecognizedText('');
+                        startListening();
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200 shrink-0"
+                    >
+                      再講
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowManualScoreCard(false);
+                        setAiFeedback(null);
+                        setRecognizedText('');
+                        nextRound();
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-primary text-white text-xs font-bold hover:brightness-105 shrink-0"
+                    >
+                      下一題 →
+                    </button>
+                  </div>
                 </motion.div>
               )}
             </div>
-          </motion.div>
-        )}
+          )}
       </AnimatePresence>
       </main>
 
@@ -1674,94 +2017,70 @@ export default function App() {
                   </button>
                 </div>
               ) : (
-                <div className="flex flex-col items-center">
-                  <div className="flex items-center gap-2 w-full justify-center">
-                    <button 
-                      onClick={() => {
-                        playClick();
-                        currentTarget && SpeechService.speak(currentTarget.word);
-                      }}
-                      className="h-[46px] w-[46px] bg-[#fffb66] text-[#275f5b] rounded-full font-bold shadow-lg flex items-center justify-center select-none shrink-0"
-                      title="聽讀音"
-                    >
-                      <Volume2 size={22} />
-                    </button>
-                    <motion.button 
-                      onMouseDown={startListening}
-                      onMouseUp={stopListening}
-                      onMouseLeave={stopListening}
-                      onTouchStart={(e) => { e.preventDefault(); startListening(); }}
-                      onTouchEnd={(e) => { e.preventDefault(); stopListening(); }}
-                      animate={isListening ? { scale: [1, 1.1, 1], transition: { repeat: Infinity, duration: 1.5 } } : {}}
-                      className={cn(
-                        "h-[56px] w-[56px] rounded-full font-normal shadow-lg flex items-center justify-center transition-all select-none shrink-0",
-                        isListening ? "bg-red-500 text-white shadow-red-200" : "bg-primary text-white shadow-primary/20"
-                      )}
-                      title={isListening ? "正在聽..." : "按住說話"}
-                    >
-                      <Mic size={26} />
-                    </motion.button>
-                    {/* Manual teacher scoring buttons (fallback when mic/Web Speech is unavailable) */}
-                    <button
-                      onClick={() => applyManualScore(100, '完全正確！', true)}
-                      className="px-2.5 h-10 rounded-full bg-emerald-500 text-white text-xs font-bold shadow hover:brightness-95 whitespace-nowrap"
-                      title="100分：完全正確！"
-                    >
-                      100✓
-                    </button>
-                    <button
-                      onClick={() => applyManualScore(90, '再加油！', true)}
-                      className="px-2.5 h-10 rounded-full bg-lime-500 text-white text-xs font-bold shadow hover:brightness-95 whitespace-nowrap"
-                      title="90分：再加油！"
-                    >
-                      90
-                    </button>
-                    <button
-                      onClick={() => applyManualScore(60, '繼續努力！', false)}
-                      className="px-2.5 h-10 rounded-full bg-amber-500 text-white text-xs font-bold shadow hover:brightness-95 whitespace-nowrap"
-                      title="60分：繼續努力！"
-                    >
-                      60
-                    </button>
-                    {/* Replay recorded voice button (or standalone record button on iOS / no-STT browsers) */}
-                    {recordedAudioUrl && (
-                      <button
-                        onClick={() => {
-                          playClick();
-                          playRecordedAudio();
-                        }}
-                        className="h-[46px] px-3 bg-blue-50 border border-blue-200 text-blue-700 rounded-full text-xs font-bold shadow flex items-center gap-1 shrink-0 hover:bg-blue-100"
-                        title="播返自己錄音"
-                      >
-                        <Play size={16} /> 重聽
-                      </button>
+                <div className="flex items-center gap-3 justify-center">
+                  <button
+                    onClick={() => {
+                      playClick();
+                      currentTarget && SpeechService.speak(currentTarget.word);
+                    }}
+                    className="h-[46px] w-[46px] bg-[#fffb66] text-[#275f5b] rounded-full font-bold shadow-lg flex items-center justify-center select-none shrink-0"
+                    title="聽讀音"
+                  >
+                    <Volume2 size={22} />
+                  </button>
+
+                  {/* Single Tap-to-Toggle Unified Record + Speech Recognition Button */}
+                  <motion.button
+                    onClick={toggleListening}
+                    animate={
+                      isListening || isVoiceRecording
+                        ? { scale: [1, 1.07, 1], transition: { repeat: Infinity, duration: 1.2 } }
+                        : {}
+                    }
+                    className={cn(
+                      'h-[54px] rounded-full font-bold shadow-lg flex items-center justify-center gap-2 transition-all select-none shrink-0 px-5',
+                      isListening || isVoiceRecording
+                        ? 'bg-red-500 text-white shadow-red-200'
+                        : 'bg-primary text-white shadow-primary/20'
                     )}
-                    {(isIOSRef.current || !SpeechService.isRecognitionSupported()) && (
-                      <button
-                        onClick={toggleStandaloneRecording}
-                        className={cn(
-                          "h-[46px] px-3 rounded-full text-xs font-bold shadow flex items-center gap-1 shrink-0 transition-all",
-                          isVoiceRecording
-                            ? "bg-red-500 text-white animate-pulse"
-                            : "bg-indigo-50 border border-indigo-200 text-indigo-700 hover:bg-indigo-100"
-                        )}
-                        title={isVoiceRecording ? "停止錄音" : "錄音重聽（獨立模式）"}
-                      >
-                        {isVoiceRecording ? <Square size={14} /> : <Mic size={14} />}
-                        {isVoiceRecording ? "停止" : "錄音"}
-                      </button>
+                    title={isListening || isVoiceRecording ? '按一下完成並評分' : '按一下開始說話'}
+                  >
+                    {isListening || isVoiceRecording ? (
+                      <>
+                        <Square size={18} fill="currentColor" />
+                        <span className="text-sm tabular-nums">{formatTimer(listenSeconds)}</span>
+                        <span className="text-xs">完成</span>
+                      </>
+                    ) : (
+                      <>
+                        <Mic size={22} />
+                        <span className="text-sm">開始講</span>
+                      </>
                     )}
-                    <button 
-                      onClick={() => {
-                        playClick();
-                        nextRound();
-                      }}
-                      className="h-[46px] w-[46px] bg-slate-200 text-slate-600 rounded-full font-normal shadow-lg flex items-center justify-center select-none shrink-0"
-                      title="下一題"
-                    >
-                      <ChevronRight size={22} />
-                    </button>
-                  </div>
+                  </motion.button>
+
+                  {/* Compact Manual Scoring Button (opens unified A/B/C/D card anytime) */}
+                  <button
+                    onClick={() => {
+                      playClick();
+                      setShowManualScoreCard(true);
+                    }}
+                    className="h-[46px] px-3.5 bg-white border border-slate-200 text-slate-700 rounded-full text-xs font-bold shadow flex items-center gap-1 shrink-0 hover:bg-slate-50"
+                    title="開啟手動 A/B/C/D 評級"
+                  >
+                    評級
+                  </button>
+
+                  <button
+                    onClick={() => {
+                      playClick();
+                      nextRound();
+                    }}
+                    className="h-[46px] w-[46px] bg-slate-200 text-slate-600 rounded-full font-normal shadow-lg flex items-center justify-center select-none shrink-0"
+                    title="下一題"
+                  >
+                    <ChevronRight size={22} />
+                  </button>
                 </div>
               )}
             </div>

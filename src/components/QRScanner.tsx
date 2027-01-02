@@ -100,11 +100,43 @@ export const QRScanner: React.FC<QRScannerProps> = ({ onScan, onClose, initialMo
         });
     }
 
+    const stopCameraSafely = () => {
+      if (html5QrCode) {
+        if (html5QrCode.isScanning) {
+          html5QrCode
+            .stop()
+            .then(() => {
+              try {
+                html5QrCode?.clear();
+              } catch {
+                // ignore
+              }
+            })
+            .catch((err) => console.warn('Scanner stop error:', err));
+        }
+      }
+      // Force-stop any leftover video tracks in the reader container
+      const video = document.querySelector('#qr-reader video') as HTMLVideoElement | null;
+      if (video && video.srcObject) {
+        const stream = video.srcObject as MediaStream;
+        stream.getTracks?.().forEach((t) => t.stop());
+        video.srcObject = null;
+      }
+    };
+
+    const onHideOrExit = () => {
+      if (document.hidden) stopCameraSafely();
+    };
+    window.addEventListener('pagehide', stopCameraSafely);
+    window.addEventListener('beforeunload', stopCameraSafely);
+    document.addEventListener('visibilitychange', onHideOrExit);
+
     return () => {
       isMounted = false;
-      if (html5QrCode && html5QrCode.isScanning) {
-        html5QrCode.stop().catch((err) => console.warn('Scanner stop error on unmount:', err));
-      }
+      window.removeEventListener('pagehide', stopCameraSafely);
+      window.removeEventListener('beforeunload', stopCameraSafely);
+      document.removeEventListener('visibilitychange', onHideOrExit);
+      stopCameraSafely();
     };
   }, [scanningMode, scannedExercise, downloading]);
 

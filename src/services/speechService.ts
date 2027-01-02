@@ -345,39 +345,38 @@ export class SpeechService {
 
   /**
    * Local Cantonese text-similarity articulation scorer (no AI API required).
-   * Uses exact matching, Cantonese homophone tolerance, and Levenshtein similarity.
-   * Exact tiered feedback:
-   * - 100分：完全正確！
-   * - 90分：再加油！
-   * - 60分：繼續努力！
-   * - 30分：再試下啦！
+   * Returns A/B/C/D grade plus exact matchRate (0-100%).
+   * - A 級 (100)：完全正確！
+   * - B 級 (90)：再加油！
+   * - C 級 (60)：繼續努力！
+   * - D 級 (30)：再試下啦！
    */
   static compareArticulation(
     speechText: string,
     targetText: string
-  ): { isMatch: boolean; score: number; feedback: string } {
+  ): { isMatch: boolean; grade: 'A' | 'B' | 'C' | 'D'; matchRate: number; score: number; feedback: string } {
     const s = SpeechService.cleanText(speechText);
     const t = SpeechService.cleanText(targetText);
 
     if (!s || !t) {
-      return { isMatch: false, score: 0, feedback: '再試下啦！' };
+      return { isMatch: false, grade: 'D', matchRate: 0, score: 0, feedback: '再試下啦！' };
     }
 
     // Exact match
     if (s === t) {
-      return { isMatch: true, score: 100, feedback: '完全正確！' };
+      return { isMatch: true, grade: 'A', matchRate: 100, score: 100, feedback: '完全正確！' };
     }
 
     // Cantonese homophone exact match (e.g. 識西瓜 -> 食西瓜)
     const sHomo = SpeechService.normalizeHomophones(s);
     const tHomo = SpeechService.normalizeHomophones(t);
     if (sHomo === tHomo) {
-      return { isMatch: true, score: 100, feedback: '完全正確！' };
+      return { isMatch: true, grade: 'A', matchRate: 100, score: 100, feedback: '完全正確！' };
     }
 
-    // Target contained inside a short fluent phrase (e.g., "佢喺度食飯" for "食飯")
-    if ((s.includes(t) || sHomo.includes(tHomo)) && s.length <= t.length + 4) {
-      return { isMatch: true, score: 100, feedback: '完全正確！' };
+    // Target contained inside a fluent phrase (e.g., "婆婆喺度食西瓜" for "食西瓜")
+    if ((s.includes(t) || sHomo.includes(tHomo)) && s.length <= t.length + 10) {
+      return { isMatch: true, grade: 'A', matchRate: 100, score: 100, feedback: '完全正確！' };
     }
 
     // Compute character overlap ratio & Levenshtein similarity on homophone-normalized strings
@@ -412,29 +411,66 @@ export class SpeechService {
     const editDist = dp[tChars.length][sChars.length];
     const editSim = 1 - editDist / Math.max(tChars.length, sChars.length);
 
-    const combined = Math.max(f1, editSim);
+    // Favor recall slightly when student speaks extra carrier words (e.g., "佢食...")
+    const combined = Math.max(f1, editSim, recall * 0.92);
+    const pct = Math.max(0, Math.min(99, Math.round(combined * 100)));
 
-    if (combined >= 0.78 || (tChars.length >= 2 && editDist === 1)) {
-      return { isMatch: true, score: 90, feedback: '再加油！' };
+    if (combined >= 0.75 || (tChars.length >= 2 && editDist === 1)) {
+      return {
+        isMatch: true,
+        grade: 'B',
+        matchRate: Math.max(75, pct),
+        score: 90,
+        feedback: '再加油！',
+      };
     }
     if (combined >= 0.45 || (tChars.length >= 3 && matchedCount >= 2)) {
-      return { isMatch: false, score: 60, feedback: '繼續努力！' };
+      return {
+        isMatch: false,
+        grade: 'C',
+        matchRate: Math.max(45, Math.min(74, pct)),
+        score: 60,
+        feedback: '繼續努力！',
+      };
     }
-    return { isMatch: false, score: 30, feedback: '再試下啦！' };
+    return {
+      isMatch: false,
+      grade: 'D',
+      matchRate: Math.min(44, pct),
+      score: 30,
+      feedback: '再試下啦！',
+    };
   }
 
   /**
-   * Evaluates multiple Web Speech API alternatives and returns the best Cantonese match.
+   * Evaluates multiple Web Speech API alternatives, returns the best Cantonese match,
+   * and optionally reports if the speech more closely matches another card in the exercise.
    */
   static compareArticulationAlternatives(
     alternatives: string[],
-    targetText: string
-  ): { isMatch: boolean; score: number; feedback: string; matchedText: string } {
+    targetText: string,
+    otherWords: string[] = []
+  ): {
+    isMatch: boolean;
+    grade: 'A' | 'B' | 'C' | 'D';
+    matchRate: number;
+    score: number;
+    feedback: string;
+    matchedText: string;
+    confusedWith?: string;
+  } {
     const unique = Array.from(
       new Set(alternatives.map((a) => String(a || '').trim()).filter(Boolean))
     );
     if (unique.length === 0) {
-      return { isMatch: false, score: 0, feedback: '再試下啦！', matchedText: '' };
+      return {
+        isMatch: false,
+        grade: 'D',
+        matchRate: 0,
+        score: 0,
+        feedback: '再試下啦！',
+        matchedText: '',
+      };
     }
 
     let best = {
@@ -445,19 +481,40 @@ export class SpeechService {
     for (let i = 1; i < unique.length; i++) {
       const candidate = unique[i];
       const res = SpeechService.compareArticulation(candidate, targetText);
-      if (res.score > best.score || (res.score === best.score && res.isMatch && !best.isMatch)) {
+      if (
+        res.matchRate > best.matchRate ||
+        (res.matchRate === best.matchRate && res.score > best.score)
+      ) {
         best = { ...res, matchedText: candidate };
       }
-      if (best.score === 100) break;
+      if (best.matchRate === 100) break;
     }
 
-    return best;
+    // Check if the utterance closely matches a different card in the same exercise
+    let confusedWith: string | undefined;
+    if (!best.isMatch && otherWords.length > 0) {
+      const cleanTarget = SpeechService.cleanText(targetText);
+      let bestOtherRate = 74;
+      for (const word of otherWords) {
+        if (!word || SpeechService.cleanText(word) === cleanTarget) continue;
+        for (const cand of unique) {
+          const otherRes = SpeechService.compareArticulation(cand, word);
+          if (otherRes.matchRate > bestOtherRate && otherRes.matchRate > best.matchRate + 15) {
+            bestOtherRate = otherRes.matchRate;
+            confusedWith = word;
+          }
+        }
+      }
+    }
+
+    return { ...best, confusedWith };
   }
 
   static startRecognition(
-    onResult: (result: string, isFinal: boolean, alternatives: string[]) => void,
+    onResult: (fullText: string, isFinal: boolean, alternatives: string[]) => void,
     onEnd: () => void,
-    onError: (error: any) => void
+    onError: (error: any) => void,
+    options?: { continuous?: boolean }
   ) {
     const SpeechRecognition =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
@@ -485,35 +542,49 @@ export class SpeechService {
       SpeechService.recognition.lang = 'zh-HK';
       SpeechService.recognition.interimResults = true;
       SpeechService.recognition.maxAlternatives = 5;
-      SpeechService.recognition.continuous = false;
+      SpeechService.recognition.continuous = options?.continuous ?? true;
+
+      let committedFinal = '';
 
       SpeechService.recognition.onresult = (event: any) => {
         let interimTranscript = '';
-        let finalTranscript = '';
-        const alternatives: string[] = [];
+        let newlyFinal = '';
+        const latestAlternatives: string[] = [];
 
         for (let i = event.resultIndex; i < event.results.length; ++i) {
           const res = event.results[i];
           if (res.isFinal) {
-            finalTranscript += res[0].transcript;
+            newlyFinal += res[0].transcript;
             for (let j = 0; j < res.length; j++) {
               const txt = String(res[j]?.transcript || '').trim();
-              if (txt && !alternatives.includes(txt)) {
-                alternatives.push(txt);
+              if (txt) {
+                const combined = (committedFinal + txt).trim();
+                if (combined && !latestAlternatives.includes(combined)) {
+                  latestAlternatives.push(combined);
+                }
+                if (!latestAlternatives.includes(txt)) {
+                  latestAlternatives.push(txt);
+                }
               }
             }
           } else {
             interimTranscript += res[0].transcript;
-            if (alternatives.length === 0 && res[0]?.transcript) {
-              alternatives.push(String(res[0].transcript).trim());
-            }
           }
         }
 
-        if (finalTranscript) {
-          onResult(finalTranscript, true, alternatives.length > 0 ? alternatives : [finalTranscript]);
-        } else if (interimTranscript) {
-          onResult(interimTranscript, false, alternatives);
+        if (newlyFinal) {
+          committedFinal += newlyFinal;
+        }
+
+        const fullText = (committedFinal + interimTranscript).trim();
+        if (newlyFinal) {
+          onResult(
+            fullText || committedFinal.trim(),
+            true,
+            latestAlternatives.length > 0 ? latestAlternatives : [fullText]
+          );
+        } else if (fullText) {
+          onResult(fullText, false, [fullText]);
         }
       };
 
@@ -539,6 +610,60 @@ export class SpeechService {
       } catch {
         // ignore
       }
+    }
+  }
+
+  /**
+   * Completely releases microphone, speech recognition, recorder, and AudioContext
+   * so the browser mic indicator turns off immediately when leaving the app or lesson.
+   */
+  static releaseAllMedia() {
+    SpeechService.stopSpeaking();
+    SpeechService.stopVolumeMonitoring();
+
+    if (SpeechService.recognition) {
+      try {
+        SpeechService.recognition.onresult = null;
+        SpeechService.recognition.onend = null;
+        SpeechService.recognition.onerror = null;
+        SpeechService.recognition.abort();
+      } catch {
+        // ignore
+      }
+      SpeechService.recognition = null;
+    }
+
+    if (SpeechService.mediaRecorder) {
+      try {
+        if (SpeechService.mediaRecorder.state !== 'inactive') {
+          SpeechService.mediaRecorder.onstop = null;
+          SpeechService.mediaRecorder.onerror = null;
+          SpeechService.mediaRecorder.stop();
+        }
+      } catch {
+        // ignore
+      }
+      SpeechService.mediaRecorder = null;
+      SpeechService.recordedChunks = [];
+    }
+
+    if (SpeechService.audioStream) {
+      try {
+        SpeechService.audioStream.getTracks().forEach((track) => track.stop());
+      } catch {
+        // ignore
+      }
+      SpeechService.audioStream = null;
+    }
+
+    if (SpeechService.audioContext) {
+      try {
+        SpeechService.audioContext.close().catch(() => {});
+      } catch {
+        // ignore
+      }
+      SpeechService.audioContext = null;
+      SpeechService.analyser = null;
     }
   }
 }
