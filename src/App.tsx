@@ -164,6 +164,7 @@ export default function App() {
   const hasFinalizedAttemptRef = useRef<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenSupported, setFullscreenSupported] = useState(false);
+  const [showFsTip, setShowFsTip] = useState(false);
 
   // Fullscreen API support & sync (desktop, Android, iPad)
   useEffect(() => {
@@ -184,6 +185,11 @@ export default function App() {
   const toggleFullscreen = useCallback(async () => {
     const doc = document as any;
     const el = document.documentElement as any;
+    if (!fullscreenSupported) {
+      setShowFsTip(true);
+      window.setTimeout(() => setShowFsTip(false), 6000);
+      return;
+    }
     try {
       if (doc.fullscreenElement || doc.webkitFullscreenElement) {
         if (doc.exitFullscreen) await doc.exitFullscreen();
@@ -194,8 +200,10 @@ export default function App() {
       }
     } catch (err) {
       console.warn('Fullscreen toggle failed:', err);
+      setShowFsTip(true);
+      window.setTimeout(() => setShowFsTip(false), 6000);
     }
-  }, []);
+  }, [fullscreenSupported]);
 
   // Automatically release microphone & audio resources when leaving app, hiding tab, or exiting playing screen
   useEffect(() => {
@@ -777,6 +785,7 @@ export default function App() {
     if (!currentTarget || isRecordingRef.current || isVoiceRecording) return;
 
     playClick();
+    SpeechService.unlockSpeech();
     hasFinalizedAttemptRef.current = false;
     roundScoredOutcomeRef.current = null;
     transcriptBufferRef.current = '';
@@ -886,17 +895,19 @@ export default function App() {
 
     if (!isRecordingRef.current && !isListening) return;
     playClick();
+    SpeechService.unlockSpeech();
     // Stop recognition first; let final chunk flush briefly before scoring
     isRecordingRef.current = false;
     setIsListening(false);
     SpeechService.stopVolumeMonitoring();
     setVolume(0);
     SpeechService.stopRecognition();
+    const waitMs = isIOSRef.current && transcriptBufferRef.current.trim() ? 120 : 350;
     window.setTimeout(() => {
       if (!hasFinalizedAttemptRef.current) {
         finalizeSpeechAttempt();
       }
-    }, 350);
+    }, waitMs);
   };
 
   const toggleListening = () => {
@@ -1127,16 +1138,14 @@ export default function App() {
               <Trophy size={14} className="text-amber-500" />
               <span className="max-w-[96px] truncate">{trackSummaryBadge}</span>
             </button>
-            {fullscreenSupported && (
-              <button
-                onClick={toggleFullscreen}
-                className="p-2 bg-slate-200/50 text-slate-600 rounded-full hover:bg-slate-200 transition-all"
-                title={isFullscreen ? '離開全螢幕' : '全螢幕'}
-                aria-label={isFullscreen ? '離開全螢幕' : '全螢幕'}
-              >
-                {isFullscreen ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
-              </button>
-            )}
+            <button
+              onClick={toggleFullscreen}
+              className="p-2 bg-slate-200/50 text-slate-600 rounded-full hover:bg-slate-200 transition-all"
+              title={isFullscreen ? '離開全螢幕' : '全螢幕'}
+              aria-label={isFullscreen ? '離開全螢幕' : '全螢幕'}
+            >
+              {isFullscreen ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
+            </button>
             <button 
               onClick={() => setIsLibraryOpen(true)}
               className="p-2 bg-slate-200/50 text-slate-600 rounded-full hover:bg-slate-200 transition-all"
@@ -1146,6 +1155,28 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* Friendly Fullscreen Tip for iPhone Safari */}
+      <AnimatePresence>
+        {showFsTip && (
+          <motion.div
+            initial={{ opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+            className="fixed top-[78px] left-1/2 -translate-x-1/2 z-[120] w-[92vw] max-w-md bg-slate-900/90 text-white text-xs font-bold px-4 py-2.5 rounded-2xl shadow-xl flex items-center justify-between gap-2"
+          >
+            <span>iPhone Safari 不支援網頁全螢幕：請按下方「分享」→「加入主畫面」，再打開即可全螢幕使用。</span>
+            <button
+              type="button"
+              onClick={() => setShowFsTip(false)}
+              className="p-1 text-slate-300 hover:text-white shrink-0"
+              aria-label="關閉提示"
+            >
+              <X size={14} />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Game Area - Full-height no-scroll in playing mode; scrollable elsewhere */}
       <main
