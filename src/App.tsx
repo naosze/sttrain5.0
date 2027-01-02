@@ -32,7 +32,9 @@ import {
   Trophy,
   Camera,
   Image as ImageIcon,
-  Check
+  Check,
+  Play,
+  Square
 } from 'lucide-react';
 import { cn, normalizeImportUrl, normalizeImportedExercise } from './lib/utils';
 import { SpeechService } from './services/speechService';
@@ -141,6 +143,10 @@ export default function App() {
   const [isMicChecking, setIsMicChecking] = useState(false);
   const [showGuidePreview, setShowGuidePreview] = useState(false);
   const shownGuideIdsRef = useRef<Set<string>>(new Set());
+  const [recordedAudioUrl, setRecordedAudioUrl] = useState<string | null>(null);
+  const [isVoiceRecording, setIsVoiceRecording] = useState(false);
+  const recordedAudioRef = useRef<HTMLAudioElement | null>(null);
+  const isIOSRef = useRef<boolean>(SpeechService.isIOSLike());
 
   // Student progress tracking state
   const [isTrackModalOpen, setIsTrackModalOpen] = useState(false);
@@ -294,6 +300,10 @@ export default function App() {
     setIsAnalyzing(false);
     setRecognizedText('');
     setHasErroredInRound(false);
+    setRecordedAudioUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
     const rawItems = exercise.items || [];
     const items = isReviewMode
       ? rawItems.filter((i) => !i.hidden && i.includeInVocab !== false)
@@ -571,45 +581,103 @@ export default function App() {
     }
   };
 
+  const updateRecordedUrl = useCallback((url: string | null) => {
+    setRecordedAudioUrl((prev) => {
+      if (prev && prev !== url) URL.revokeObjectURL(prev);
+      return url;
+    });
+  }, []);
+
+  const playRecordedAudio = useCallback(() => {
+    if (!recordedAudioUrl) return;
+    try {
+      if (recordedAudioRef.current) {
+        recordedAudioRef.current.pause();
+        recordedAudioRef.current.currentTime = 0;
+      }
+      const audio = new Audio(recordedAudioUrl);
+      recordedAudioRef.current = audio;
+      audio.play().catch((err) => console.warn('Playback failed:', err));
+    } catch (err) {
+      console.warn('Playback error:', err);
+    }
+  }, [recordedAudioUrl]);
+
+  const toggleStandaloneRecording = async () => {
+    if (isVoiceRecording) {
+      setIsVoiceRecording(false);
+      const url = await SpeechService.stopAudioRecording();
+      if (url) {
+        updateRecordedUrl(url);
+        setStatus('錄音完成，可以按「播返」重聽！');
+      }
+      return;
+    }
+    if (!SpeechService.isRecordingSupported()) {
+      setStatus('此瀏覽器不支援錄音重聽');
+      return;
+    }
+    const ok = await SpeechService.startAudioRecording();
+    if (ok) {
+      setIsVoiceRecording(true);
+      setStatus('正在錄音... 再按一次停止');
+    } else {
+      setStatus('未能使用麥克風錄音');
+    }
+  };
+
   const startListening = () => {
     if (!currentTarget || isRecordingRef.current) return;
 
     if (!SpeechService.isRecognitionSupported()) {
-      setStatus('此瀏覽器不支援即時語音辨識，可使用下方評分按鈕');
+      setStatus('此瀏覽器不支援即時語音辨識，可使用錄音或手動評分');
       return;
     }
 
     isRecordingRef.current = true;
     setIsListening(true);
     setRecognizedText('');
+    setAiFeedback(null);
+    updateRecordedUrl(null);
     setStatus('正在聽你說話...');
-    SpeechService.startVolumeMonitoring((v) => setVolume(v));
+
+    // Avoid simultaneous getUserMedia / MediaRecorder on iOS/iPad Safari so Web Speech API isn't silenced
+    if (!isIOSRef.current) {
+      SpeechService.startVolumeMonitoring((v) => setVolume(v));
+      SpeechService.startAudioRecording().catch(() => {});
+    }
 
     SpeechService.startRecognition(
-      (result, isFinal) => {
+      (result, isFinal, alternatives) => {
         if (isFinal) {
-          handleRecognitionResult(result);
+          handleRecognitionResult(result, alternatives);
         } else {
           setRecognizedText(result);
         }
       },
-      () => {
+      async () => {
         isRecordingRef.current = false;
         setIsListening(false);
         SpeechService.stopVolumeMonitoring();
         setVolume(0);
+        if (!isIOSRef.current) {
+          const url = await SpeechService.stopAudioRecording();
+          if (url) updateRecordedUrl(url);
+        }
       },
-      (error) => {
+      async (error) => {
         const errorMsg = typeof error === 'string' ? error : (error as any)?.message || 'unknown';
+        isRecordingRef.current = false;
+        setIsListening(false);
+        SpeechService.stopVolumeMonitoring();
+        setVolume(0);
+        if (!isIOSRef.current) {
+          const url = await SpeechService.stopAudioRecording();
+          if (url) updateRecordedUrl(url);
+        }
         if (errorMsg === 'aborted') {
-          isRecordingRef.current = false;
-          setIsListening(false);
           return;
         }
-        isRecordingRef.current = false;
-        setIsListening(false);
-        SpeechService.stopVolumeMonitoring();
-        setVolume(0);
         if (errorMsg === 'no-speech') {
           setStatus('聽不到聲音，請再試一次');
         } else if (errorMsg === 'not-allowed' || errorMsg.includes('permission')) {
@@ -623,20 +691,23 @@ export default function App() {
     );
   };
 
-  const handleRecognitionResult = (result: string) => {
-    if (!result) {
+  const handleRecognitionResult = (result: string, alternatives?: string[]) => {
+    if (!result && (!alternatives || alternatives.length === 0)) {
       setStatus('聽不到聲音，請再試一次或大聲一點');
       return;
     }
-    setRecognizedText(result);
+    const candidates = alternatives && alternatives.length > 0 ? alternatives : [result];
+    setRecognizedText(result || candidates[0]);
     if (!currentTarget) return;
 
     setIsAnalyzing(true);
     setStatus('正在分析發音...');
 
     try {
-      const analysis = SpeechService.compareArticulation(result, currentTarget.word);
+      const analysis = SpeechService.compareArticulationAlternatives(candidates, currentTarget.word);
       const currentFeedback = analysis.feedback;
+      const shownText = analysis.matchedText || result;
+      setRecognizedText(shownText);
       setAiFeedback({
         score: analysis.score,
         feedback: currentFeedback,
@@ -646,7 +717,7 @@ export default function App() {
         handleCorrect(currentFeedback);
       } else {
         handleWrong(currentFeedback);
-        setStatus(`辨識結果：${result}（得分：${analysis.score}）`);
+        setStatus(`辨識結果：${shownText}（得分：${analysis.score}）`);
       }
     } finally {
       setIsAnalyzing(false);
@@ -665,12 +736,16 @@ export default function App() {
     }
   };
 
-  const stopListening = () => {
+  const stopListening = async () => {
     isRecordingRef.current = false;
     setIsListening(false);
     SpeechService.stopVolumeMonitoring();
     setVolume(0);
     SpeechService.stopRecognition();
+    if (!isIOSRef.current) {
+      const url = await SpeechService.stopAudioRecording();
+      if (url) updateRecordedUrl(url);
+    }
   };
 
   const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -1421,27 +1496,31 @@ export default function App() {
             )}
           >
             <div className="flex flex-col items-center gap-6 w-full max-w-md pointer-events-auto">
-              {/* Volume Visualizer */}
+              {/* Volume Visualizer (on iOS Safari, show gentle pulsing dot to avoid mic conflict) */}
               {isListening && (
                 <motion.div 
                   initial={{ opacity: 0, scale: 0.9 }}
                   animate={{ opacity: 1, scale: 1 }}
                   className="bg-white/40 backdrop-blur-md px-6 py-3 rounded-full border border-white/20 flex items-center gap-4 shadow-xl"
                 >
-                  <div className="flex gap-1.5 items-end h-6">
-                    {[...Array(12)].map((_, i) => (
-                      <motion.div 
-                        key={i}
-                        animate={{ 
-                          height: Math.max(6, (volume / 100) * 24 * (0.5 + Math.random() * 0.5)),
-                          backgroundColor: volume > 15 ? '#ef4444' : '#fca5a5'
-                        }}
-                        className="w-2 rounded-full transition-colors"
-                      />
-                    ))}
-                  </div>
+                  {isIOSRef.current ? (
+                    <div className="w-3 h-3 rounded-full bg-red-500 animate-ping" />
+                  ) : (
+                    <div className="flex gap-1.5 items-end h-6">
+                      {[...Array(12)].map((_, i) => (
+                        <motion.div 
+                          key={i}
+                          animate={{ 
+                            height: Math.max(6, (volume / 100) * 24 * (0.5 + Math.random() * 0.5)),
+                            backgroundColor: volume > 15 ? '#ef4444' : '#fca5a5'
+                          }}
+                          className="w-2 rounded-full transition-colors"
+                        />
+                      ))}
+                    </div>
+                  )}
                   <span className="text-sm font-black text-red-600 drop-shadow-sm">
-                    {volume > 15 ? "正在接收聲音..." : "請大聲一點"}
+                    {isIOSRef.current ? "正在聆聽..." : volume > 15 ? "正在接收聲音..." : "請大聲一點"}
                   </span>
                 </motion.div>
               )}
@@ -1502,6 +1581,18 @@ export default function App() {
                           </p>
                         </div>
                       </div>
+                      {recordedAudioUrl && !isListening && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            playRecordedAudio();
+                          }}
+                          className="mt-1 px-4 py-1.5 rounded-full bg-blue-50 border border-blue-200 text-blue-700 text-xs font-bold hover:bg-blue-100 inline-flex items-center gap-1.5"
+                        >
+                          <Play size={13} /> 播返自己把聲
+                        </button>
+                      )}
                     </motion.div>
                   )}
                 </motion.div>
@@ -1632,6 +1723,34 @@ export default function App() {
                     >
                       60
                     </button>
+                    {/* Replay recorded voice button (or standalone record button on iOS / no-STT browsers) */}
+                    {recordedAudioUrl && (
+                      <button
+                        onClick={() => {
+                          playClick();
+                          playRecordedAudio();
+                        }}
+                        className="h-[46px] px-3 bg-blue-50 border border-blue-200 text-blue-700 rounded-full text-xs font-bold shadow flex items-center gap-1 shrink-0 hover:bg-blue-100"
+                        title="播返自己錄音"
+                      >
+                        <Play size={16} /> 重聽
+                      </button>
+                    )}
+                    {(isIOSRef.current || !SpeechService.isRecognitionSupported()) && (
+                      <button
+                        onClick={toggleStandaloneRecording}
+                        className={cn(
+                          "h-[46px] px-3 rounded-full text-xs font-bold shadow flex items-center gap-1 shrink-0 transition-all",
+                          isVoiceRecording
+                            ? "bg-red-500 text-white animate-pulse"
+                            : "bg-indigo-50 border border-indigo-200 text-indigo-700 hover:bg-indigo-100"
+                        )}
+                        title={isVoiceRecording ? "停止錄音" : "錄音重聽（獨立模式）"}
+                      >
+                        {isVoiceRecording ? <Square size={14} /> : <Mic size={14} />}
+                        {isVoiceRecording ? "停止" : "錄音"}
+                      </button>
+                    )}
                     <button 
                       onClick={() => {
                         playClick();

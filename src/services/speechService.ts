@@ -1,8 +1,105 @@
 /**
  * SpeechService handles browser-native Cantonese Text-to-Speech (TTS),
- * Web Speech API recognition, and local multi-tier articulation scoring.
+ * Web Speech API recognition (multi-alternative + homophone-tolerant),
+ * in-browser voice recording/playback (MediaRecorder), and local
+ * multi-tier articulation scoring.
  * 100% static-compatible: no server or API key required.
  */
+
+// Common HK Cantonese homophone / near-sound groups frequently swapped by Web Speech API
+const CANTONESE_HOMOPHONE_GROUPS: string[] = [
+  '食識色式熄',
+  '彈談痰壇',
+  '唱暢帳',
+  '睇體替梯',
+  '瞓訓奮份分',
+  '飲蔭印任',
+  '跑飽刨泡',
+  '跳挑',
+  '喊函含',
+  '笑少消燒',
+  '寫舍捨社',
+  '畫劃話華',
+  '洗細世勢',
+  '吹催',
+  '煮主注住',
+  '開害海',
+  '關慣館',
+  '剪展戰',
+  '行衡恆',
+  '坐座做左佐',
+  '飛非肥',
+  '游遊由油郵',
+  '玩灣彎',
+  '買賣邁',
+  '畀俾比彼',
+  '佢去許',
+  '係喺戲喜',
+  '波播破',
+  '車斜',
+  '書舒輸梳',
+  '貓茅矛毛',
+  '狗久九救',
+  '魚余如雨語',
+  '鞋蟹孩',
+  '杯卑背',
+  '碗換玩',
+  '花化畫',
+  '飯犯販翻',
+  '水誰睡稅',
+  '茶查叉',
+  '湯糖堂躺',
+  '菜彩採',
+  '餅並柄',
+  '蛋但淡',
+  '果個過',
+  '蘋平評瓶',
+  '蕉焦招朝',
+  '橙撐',
+  '瓜寡掛',
+  '爸巴吧把',
+  '媽馬麻嗎',
+  '公工功攻',
+  '婆坡破',
+  '哥歌割',
+  '姐借斜',
+  '弟第低底',
+  '妹每梅媒',
+  '師思絲私詩',
+  '生聲升星',
+  '學覺落',
+  '屋烏污',
+  '床創窗',
+  '門文問聞',
+  '燈登等',
+  '鐘中終鍾',
+  '筆必畢',
+  '紙止子指紫',
+  '跳鳥',
+  '剪前',
+  '拍泊',
+  '推梯',
+  '拉喇',
+  '踢剔',
+  '爬趴',
+  '企期棋',
+  '掃蘇',
+  '刷沙',
+  '沖充蟲',
+  '剪電',
+  '貼帖',
+];
+
+const HOMOPHONE_MAP: Record<string, string> = {};
+for (const group of CANTONESE_HOMOPHONE_GROUPS) {
+  const chars = Array.from(group);
+  const canonical = chars[0];
+  for (const ch of chars) {
+    if (!HOMOPHONE_MAP[ch]) {
+      HOMOPHONE_MAP[ch] = canonical;
+    }
+  }
+}
 
 export class SpeechService {
   private static recognition: any = null;
@@ -10,6 +107,17 @@ export class SpeechService {
   private static audioContext: AudioContext | null = null;
   private static analyser: AnalyserNode | null = null;
   private static animationFrame: number | null = null;
+  private static mediaRecorder: MediaRecorder | null = null;
+  private static recordedChunks: Blob[] = [];
+  private static recorderMimeType = '';
+
+  static isIOSLike(): boolean {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    if (/iPad|iPhone|iPod/i.test(ua)) return true;
+    // iPadOS 13+ reports Macintosh with touch points
+    return navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+  }
 
   private static getPreferredCantoneseVoice(): SpeechSynthesisVoice | null {
     if (typeof window === 'undefined' || !window.speechSynthesis) return null;
@@ -20,7 +128,9 @@ export class SpeechService {
     if (exact) return exact;
     const yue = voices.find((v) => v.lang.toLowerCase().includes('yue'));
     if (yue) return yue;
-    const hkName = voices.find((v) => /hong kong|cantonese|sinji|tracy|hanhan|粵語|廣東話/i.test(v.name));
+    const hkName = voices.find((v) =>
+      /hong kong|cantonese|sinji|tracy|hanhan|粵語|廣東話/i.test(v.name)
+    );
     if (hkName) return hkName;
     const zh = voices.find((v) => v.lang.toLowerCase().startsWith('zh'));
     return zh || null;
@@ -55,6 +165,15 @@ export class SpeechService {
   static isRecognitionSupported(): boolean {
     if (typeof window === 'undefined') return false;
     return !!((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
+  }
+
+  static isRecordingSupported(): boolean {
+    return (
+      typeof window !== 'undefined' &&
+      typeof navigator !== 'undefined' &&
+      !!navigator.mediaDevices?.getUserMedia &&
+      typeof MediaRecorder !== 'undefined'
+    );
   }
 
   static async getMicrophoneStream(): Promise<MediaStream | null> {
@@ -118,14 +237,116 @@ export class SpeechService {
     }
   }
 
+  static async startAudioRecording(): Promise<boolean> {
+    if (!SpeechService.isRecordingSupported()) return false;
+    try {
+      // Stop any leftover recorder cleanly
+      if (SpeechService.mediaRecorder && SpeechService.mediaRecorder.state !== 'inactive') {
+        try {
+          SpeechService.mediaRecorder.stop();
+        } catch {
+          // ignore
+        }
+      }
+      const stream = await SpeechService.getMicrophoneStream();
+      if (!stream) return false;
+
+      const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+      let chosenMime = '';
+      for (const mime of candidates) {
+        if (typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(mime)) {
+          chosenMime = mime;
+          break;
+        }
+      }
+      SpeechService.recorderMimeType = chosenMime;
+      SpeechService.recordedChunks = [];
+
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          SpeechService.recordedChunks.push(ev.data);
+        }
+      };
+
+      SpeechService.mediaRecorder = recorder;
+      recorder.start();
+      return true;
+    } catch (e) {
+      console.warn('MediaRecorder start failed:', e);
+      return false;
+    }
+  }
+
+  static stopAudioRecording(): Promise<string | null> {
+    return new Promise((resolve) => {
+      const recorder = SpeechService.mediaRecorder;
+      if (!recorder || recorder.state === 'inactive') {
+        SpeechService.mediaRecorder = null;
+        if (SpeechService.recordedChunks.length > 0) {
+          const blob = new Blob(SpeechService.recordedChunks, {
+            type: SpeechService.recorderMimeType || 'audio/webm',
+          });
+          SpeechService.recordedChunks = [];
+          resolve(blob.size > 0 ? URL.createObjectURL(blob) : null);
+        } else {
+          resolve(null);
+        }
+        return;
+      }
+
+      const finish = () => {
+        SpeechService.mediaRecorder = null;
+        if (SpeechService.recordedChunks.length === 0) {
+          resolve(null);
+          return;
+        }
+        const blob = new Blob(SpeechService.recordedChunks, {
+          type: recorder.mimeType || SpeechService.recorderMimeType || 'audio/webm',
+        });
+        SpeechService.recordedChunks = [];
+        resolve(blob.size > 0 ? URL.createObjectURL(blob) : null);
+      };
+
+      recorder.onstop = finish;
+      recorder.onerror = () => {
+        SpeechService.mediaRecorder = null;
+        SpeechService.recordedChunks = [];
+        resolve(null);
+      };
+
+      try {
+        recorder.stop();
+      } catch {
+        finish();
+      }
+    });
+  }
+
   static async prepareMicrophone(): Promise<boolean> {
     const stream = await SpeechService.getMicrophoneStream();
     return !!stream;
   }
 
+  private static cleanText(s: string): string {
+    return s
+      .replace(/[，。！？、；：「」『』（）()【】\[\]\s.,!?;:'"~～…]/g, '')
+      .toLowerCase();
+  }
+
+  private static normalizeHomophones(s: string): string {
+    return Array.from(s)
+      .map((ch) => HOMOPHONE_MAP[ch] || ch)
+      .join('');
+  }
+
   /**
    * Local Cantonese text-similarity articulation scorer (no AI API required).
-   * Preserves the exact requested tiered feedback:
+   * Uses exact matching, Cantonese homophone tolerance, and Levenshtein similarity.
+   * Exact tiered feedback:
    * - 100分：完全正確！
    * - 90分：再加油！
    * - 60分：繼續努力！
@@ -135,13 +356,8 @@ export class SpeechService {
     speechText: string,
     targetText: string
   ): { isMatch: boolean; score: number; feedback: string } {
-    const clean = (s: string) =>
-      s
-        .replace(/[，。！？、；：「」『』（）()【】\[\]\s.,!?;:'"~～…]/g, '')
-        .toLowerCase();
-
-    const s = clean(speechText);
-    const t = clean(targetText);
+    const s = SpeechService.cleanText(speechText);
+    const t = SpeechService.cleanText(targetText);
 
     if (!s || !t) {
       return { isMatch: false, score: 0, feedback: '再試下啦！' };
@@ -152,14 +368,21 @@ export class SpeechService {
       return { isMatch: true, score: 100, feedback: '完全正確！' };
     }
 
-    // Target contained inside a longer fluent phrase (e.g., "佢喺度食飯" for "食飯")
-    if (s.includes(t) && s.length <= t.length + 4) {
+    // Cantonese homophone exact match (e.g. 識西瓜 -> 食西瓜)
+    const sHomo = SpeechService.normalizeHomophones(s);
+    const tHomo = SpeechService.normalizeHomophones(t);
+    if (sHomo === tHomo) {
       return { isMatch: true, score: 100, feedback: '完全正確！' };
     }
 
-    // Compute character overlap ratio & Levenshtein similarity
-    const tChars = Array.from(t);
-    const sChars = Array.from(s);
+    // Target contained inside a short fluent phrase (e.g., "佢喺度食飯" for "食飯")
+    if ((s.includes(t) || sHomo.includes(tHomo)) && s.length <= t.length + 4) {
+      return { isMatch: true, score: 100, feedback: '完全正確！' };
+    }
+
+    // Compute character overlap ratio & Levenshtein similarity on homophone-normalized strings
+    const tChars = Array.from(tHomo);
+    const sChars = Array.from(sHomo);
 
     const remaining = [...sChars];
     let matchedCount = 0;
@@ -200,8 +423,39 @@ export class SpeechService {
     return { isMatch: false, score: 30, feedback: '再試下啦！' };
   }
 
+  /**
+   * Evaluates multiple Web Speech API alternatives and returns the best Cantonese match.
+   */
+  static compareArticulationAlternatives(
+    alternatives: string[],
+    targetText: string
+  ): { isMatch: boolean; score: number; feedback: string; matchedText: string } {
+    const unique = Array.from(
+      new Set(alternatives.map((a) => String(a || '').trim()).filter(Boolean))
+    );
+    if (unique.length === 0) {
+      return { isMatch: false, score: 0, feedback: '再試下啦！', matchedText: '' };
+    }
+
+    let best = {
+      ...SpeechService.compareArticulation(unique[0], targetText),
+      matchedText: unique[0],
+    };
+
+    for (let i = 1; i < unique.length; i++) {
+      const candidate = unique[i];
+      const res = SpeechService.compareArticulation(candidate, targetText);
+      if (res.score > best.score || (res.score === best.score && res.isMatch && !best.isMatch)) {
+        best = { ...res, matchedText: candidate };
+      }
+      if (best.score === 100) break;
+    }
+
+    return best;
+  }
+
   static startRecognition(
-    onResult: (result: string, isFinal: boolean) => void,
+    onResult: (result: string, isFinal: boolean, alternatives: string[]) => void,
     onEnd: () => void,
     onError: (error: any) => void
   ) {
@@ -230,25 +484,36 @@ export class SpeechService {
       SpeechService.recognition = new SpeechRecognition();
       SpeechService.recognition.lang = 'zh-HK';
       SpeechService.recognition.interimResults = true;
-      SpeechService.recognition.maxAlternatives = 1;
+      SpeechService.recognition.maxAlternatives = 5;
       SpeechService.recognition.continuous = false;
 
       SpeechService.recognition.onresult = (event: any) => {
         let interimTranscript = '';
         let finalTranscript = '';
+        const alternatives: string[] = [];
 
         for (let i = event.resultIndex; i < event.results.length; ++i) {
-          if (event.results[i].isFinal) {
-            finalTranscript += event.results[i][0].transcript;
+          const res = event.results[i];
+          if (res.isFinal) {
+            finalTranscript += res[0].transcript;
+            for (let j = 0; j < res.length; j++) {
+              const txt = String(res[j]?.transcript || '').trim();
+              if (txt && !alternatives.includes(txt)) {
+                alternatives.push(txt);
+              }
+            }
           } else {
-            interimTranscript += event.results[i][0].transcript;
+            interimTranscript += res[0].transcript;
+            if (alternatives.length === 0 && res[0]?.transcript) {
+              alternatives.push(String(res[0].transcript).trim());
+            }
           }
         }
 
         if (finalTranscript) {
-          onResult(finalTranscript, true);
+          onResult(finalTranscript, true, alternatives.length > 0 ? alternatives : [finalTranscript]);
         } else if (interimTranscript) {
-          onResult(interimTranscript, false);
+          onResult(interimTranscript, false, alternatives);
         }
       };
 
